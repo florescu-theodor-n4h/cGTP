@@ -1,0 +1,4 @@
+option('curl_prefix', type: 'string', value: '/opt/curl8-quic',
+       description: 'Prefix of the dynamically linked libcurl used by the Anthropic provider (empty: use pkg-config)')
+option('tests', type: 'feature', value: 'enabled',
+       description: 'Build and register the unit tests')

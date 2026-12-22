@@ -1,0 +1,7 @@
+[wrap-git]
+url = https://github.com/afranchuk/prettyprint.git
+revision = ea87ab4a5892c43014d673638f652ef5cc7a52bd
+patch_directory = prettyprint
+
+[provide]
+dependency_names = prettyprint
