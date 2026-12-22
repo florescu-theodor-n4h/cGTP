@@ -18,6 +18,17 @@ test_storage = executable('test_storage', 'test_storage.c',
 
 test('storage', test_storage, workdir: meson.current_build_dir())
 
+sh = find_program('sh', required: false)
+readelf = find_program('readelf', required: false)
+if sh.found() and readelf.found()
+  test('dynamic-linking', sh,
+    args: [files('../tools/check-dynamic.sh'), meson.project_build_root()],
+    depends: [cgtp_exe, app_mod, tui_mod, anthropic_mod])
+endif
+
 test('core', test_core,
-  env: {'CGTP_MODULE_PATH': provider_dir},
+  env: {
+    'CGTP_MODULE_PATH': provider_dir,
+    'CGTP_EXAMPLE_CONFIG': meson.project_source_root() / 'data' / 'cgtp.conf.example',
+  },
   depends: [anthropic_mod])

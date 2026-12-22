@@ -84,6 +84,7 @@ module_rpath = origin_rpath + (curl_libdir != '' ? ':' + curl_libdir : '')
 subdir('src')
 subdir('tui')
 subdir('providers/anthropic')
+subdir('data')
 
 if get_option('tests').enabled()
   subdir('tests')

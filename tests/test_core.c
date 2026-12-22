@@ -478,6 +478,15 @@ static void test_config_parse(void)
 	CHECK(cgtp_config_parse(&cfg, "theme=purple\n", 13, err, sizeof err) == CGTP_ERR_PARSE);
 	CHECK(cgtp_config_parse(&cfg, "provider=../evil\n", 17, err, sizeof err) == CGTP_ERR_PARSE);
 	cgtp_config_free(&cfg);
+
+	if (getenv("CGTP_EXAMPLE_CONFIG")) {
+		cgtp_config example;
+
+		CHECK(cgtp_config_defaults(&example) == CGTP_OK);
+		CHECK(cgtp_config_load(&example, getenv("CGTP_EXAMPLE_CONFIG"), err, sizeof err) == CGTP_OK);
+		CHECK(strcmp(example.provider, "anthropic") == 0 && example.max_tokens == 4096);
+		cgtp_config_free(&example);
+	}
 }
 
 static void test_conversation(void)

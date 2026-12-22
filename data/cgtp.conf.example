@@ -1,0 +1,31 @@
+# cgtp configuration (copy to ~/.cgtp.conf or point CGTP_CONFIG at it).
+# Lines starting with # or ; are comments. Unknown settings are rejected.
+
+# Provider module to load: "anthropic" loads cgtp_provider_anthropic.
+provider=anthropic
+
+# Model identifier and maximum number of tokens in a reply (1..200000).
+model=claude-sonnet-4-5
+max_tokens=4096
+
+# Colour theme: dark or light.
+theme=dark
+
+# Stream replies as they are generated (server-sent events).
+streaming=true
+
+# Show the conversation list panel at startup (toggle with Ctrl+B).
+sidebar=false
+
+# Optional system prompt. Use \n for line breaks inside quotes.
+# system_prompt="You are a concise assistant."
+
+# Optional database location (default: ~/.cgtp.db). Empty disables saving.
+# database=/path/to/cgtp.db
+
+# Optional API endpoint override (default: https://api.anthropic.com/v1/messages).
+# base_url=https://api.anthropic.com/v1/messages
+
+# The API key is normally taken from the ANTHROPIC_API_KEY environment
+# variable, which always overrides this setting. Prefer the environment.
+# api_key=
