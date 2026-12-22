@@ -82,3 +82,8 @@ origin_rpath = '$ORIGIN'
 module_rpath = origin_rpath + (curl_libdir != '' ? ':' + curl_libdir : '')
 
 subdir('src')
+subdir('tui')
+
+if get_option('tests').enabled()
+  subdir('tests')
+endif
