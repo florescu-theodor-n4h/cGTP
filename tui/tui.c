@@ -528,22 +528,22 @@ static void draw_status(cgtp_tui *tui)
 
 	put_fill(tui, y, x0, x1, st);
 
+	char hint[128];
+
 	if (tui->busy) {
-		snprintf(right, sizeof right, "%s generating  Esc to stop ",
+		snprintf(hint, sizeof hint, "%s generating  Esc to stop ",
 		         spinner_frames[tui->spinner % SPINNER_FRAMES]);
 	} else if (tui->mode == MODE_NORMAL) {
-		snprintf(right, sizeof right, "NORMAL  j/k g/G scroll  i insert  y copy  q quit ");
+		snprintf(hint, sizeof hint, "NORMAL  j/k g/G scroll  i insert  y copy  q quit ");
 	} else if (tui->mode == MODE_PANEL) {
-		snprintf(right, sizeof right, "CHATS  j/k move  Enter open  Esc back ");
+		snprintf(hint, sizeof hint, "CHATS  j/k move  Enter open  Esc back ");
 	} else {
-		snprintf(right, sizeof right, "Enter send  Alt+Enter newline  Ctrl+B chats ");
+		snprintf(hint, sizeof hint, "Enter send  Alt+Enter newline  Ctrl+B chats ");
 	}
-	if (tui->scroll > 0) {
-		char tmp[256];
-
-		snprintf(tmp, sizeof tmp, "\xE2\x86\x91%ld  %s", tui->scroll, right);
-		snprintf(right, sizeof right, "%s", tmp);
-	}
+	if (tui->scroll > 0)
+		snprintf(right, sizeof right, "\xE2\x86\x91%ld  %s", tui->scroll, hint);
+	else
+		snprintf(right, sizeof right, "%s", hint);
 	rwidth = (int)cgtp_text_width(right, strlen(right));
 	if (rwidth > tui->main_w / 2) {
 		right[0] = '\0';
