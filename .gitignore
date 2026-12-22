@@ -1,0 +1,8 @@
+build/
+builddir/
+.crush/
+subprojects/prettyprint/
+subprojects/packagecache/
+*.db
+*.db-journal
+.cgtp*
