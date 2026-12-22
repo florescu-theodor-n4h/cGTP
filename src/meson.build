@@ -52,10 +52,19 @@ conversation_lib = shared_library('cgtp_conversation', 'conversation.c',
 
 conversation_dep = declare_dependency(link_with: conversation_lib, include_directories: inc)
 
+storage_lib = shared_library('cgtp_storage', 'storage.c',
+  include_directories: inc,
+  dependencies: [conversation_dep, message_dep, sqlite_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+storage_dep = declare_dependency(link_with: storage_lib, include_directories: inc)
+
 app_mod = shared_library('cgtp_app', 'app.c',
   name_prefix: '',
   include_directories: inc,
-  dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep],
+  dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep, storage_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

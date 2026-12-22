@@ -1,0 +1,508 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026 cGTP contributors
+ */
+#include "storage.h"
+
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct cgtp_storage {
+	sqlite3 *db;
+	char error[256];
+};
+
+static const char schema_sql[] =
+	"CREATE TABLE IF NOT EXISTS conversations ("
+	" id INTEGER PRIMARY KEY AUTOINCREMENT,"
+	" title TEXT NOT NULL,"
+	" model TEXT NOT NULL DEFAULT '',"
+	" created_at INTEGER NOT NULL,"
+	" updated_at INTEGER NOT NULL);"
+	"CREATE TABLE IF NOT EXISTS messages ("
+	" id INTEGER PRIMARY KEY AUTOINCREMENT,"
+	" conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,"
+	" seq INTEGER NOT NULL,"
+	" role TEXT NOT NULL CHECK (role IN ('user','assistant')),"
+	" content TEXT NOT NULL,"
+	" created_at INTEGER NOT NULL,"
+	" UNIQUE (conversation_id, seq));"
+	"CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC);";
+
+static cgtp_err db_error(cgtp_storage *st, const char *what)
+{
+	snprintf(st->error, sizeof st->error, "%s: %s", what, sqlite3_errmsg(st->db));
+	return CGTP_ERR_STORAGE;
+}
+
+const char *cgtp_storage_errmsg(const cgtp_storage *st)
+{
+	return st && st->error[0] ? st->error : "no error";
+}
+
+static cgtp_err exec(cgtp_storage *st, const char *sql)
+{
+	char *msg = NULL;
+
+	if (sqlite3_exec(st->db, sql, NULL, NULL, &msg) != SQLITE_OK) {
+		snprintf(st->error, sizeof st->error, "%s", msg ? msg : sqlite3_errmsg(st->db));
+		sqlite3_free(msg);
+		return CGTP_ERR_STORAGE;
+	}
+	return CGTP_OK;
+}
+
+static cgtp_err tx_begin(cgtp_storage *st)
+{
+	return exec(st, "BEGIN IMMEDIATE");
+}
+
+static cgtp_err tx_commit(cgtp_storage *st)
+{
+	cgtp_err err = exec(st, "COMMIT");
+
+	if (err != CGTP_OK)
+		sqlite3_exec(st->db, "ROLLBACK", NULL, NULL, NULL);
+	return err;
+}
+
+static void tx_rollback(cgtp_storage *st)
+{
+	char saved[sizeof st->error];
+
+	memcpy(saved, st->error, sizeof saved);
+	sqlite3_exec(st->db, "ROLLBACK", NULL, NULL, NULL);
+	memcpy(st->error, saved, sizeof saved);
+}
+
+static cgtp_err migrate(cgtp_storage *st)
+{
+	sqlite3_stmt *stmt = NULL;
+	int version = 0;
+	cgtp_err err;
+
+	if (sqlite3_prepare_v2(st->db, "PRAGMA user_version", -1, &stmt, NULL) != SQLITE_OK)
+		return db_error(st, "reading schema version");
+	if (sqlite3_step(stmt) == SQLITE_ROW)
+		version = sqlite3_column_int(stmt, 0);
+	sqlite3_finalize(stmt);
+
+	if (version > CGTP_STORAGE_SCHEMA_VERSION) {
+		snprintf(st->error, sizeof st->error,
+		         "database was created by a newer version of cgtp (schema %d)", version);
+		return CGTP_ERR_STORAGE;
+	}
+	if (version == CGTP_STORAGE_SCHEMA_VERSION)
+		return CGTP_OK;
+
+	err = tx_begin(st);
+	if (err != CGTP_OK)
+		return err;
+	err = exec(st, schema_sql);
+	if (err == CGTP_OK) {
+		char pragma[64];
+
+		snprintf(pragma, sizeof pragma, "PRAGMA user_version = %d", CGTP_STORAGE_SCHEMA_VERSION);
+		err = exec(st, pragma);
+	}
+	if (err != CGTP_OK) {
+		tx_rollback(st);
+		return err;
+	}
+	return tx_commit(st);
+}
+
+cgtp_err cgtp_storage_open(const char *path, cgtp_storage **out, char *errbuf, size_t errcap)
+{
+	cgtp_storage *st;
+	cgtp_err err;
+
+	if (!path || !out)
+		return CGTP_ERR_INVALID;
+	*out = NULL;
+	if (errbuf && errcap)
+		errbuf[0] = '\0';
+	st = calloc(1, sizeof *st);
+	if (!st)
+		return CGTP_ERR_NOMEM;
+	if (sqlite3_open_v2(path, &st->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+	                    NULL) != SQLITE_OK) {
+		snprintf(st->error, sizeof st->error, "cannot open database '%s': %s", path,
+		         st->db ? sqlite3_errmsg(st->db) : "out of memory");
+		err = CGTP_ERR_STORAGE;
+		goto fail;
+	}
+	sqlite3_busy_timeout(st->db, 5000);
+	err = exec(st, "PRAGMA foreign_keys = ON");
+	if (err == CGTP_OK)
+		err = exec(st, "PRAGMA synchronous = FULL");
+	if (err == CGTP_OK)
+		err = migrate(st);
+	if (err != CGTP_OK)
+		goto fail;
+	*out = st;
+	return CGTP_OK;
+
+fail:
+	if (errbuf && errcap)
+		snprintf(errbuf, errcap, "%s", st->error);
+	if (st->db)
+		sqlite3_close(st->db);
+	free(st);
+	return err;
+}
+
+void cgtp_storage_close(cgtp_storage *st)
+{
+	if (!st)
+		return;
+	sqlite3_close(st->db);
+	free(st);
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                         */
+/* ------------------------------------------------------------------ */
+
+static cgtp_err prepare(cgtp_storage *st, const char *sql, sqlite3_stmt **stmt)
+{
+	if (sqlite3_prepare_v2(st->db, sql, -1, stmt, NULL) != SQLITE_OK)
+		return db_error(st, "preparing statement");
+	return CGTP_OK;
+}
+
+static cgtp_err step_done(cgtp_storage *st, sqlite3_stmt *stmt, const char *what)
+{
+	int rc = sqlite3_step(stmt);
+
+	if (rc != SQLITE_DONE)
+		return db_error(st, what);
+	return CGTP_OK;
+}
+
+static cgtp_err validate(const cgtp_conversation *conv)
+{
+	size_t i;
+	int seen_unsaved = 0;
+
+	if (!conv || !conv->title || !*conv->title)
+		return CGTP_ERR_INVALID;
+	for (i = 0; i < conv->count; i++) {
+		const cgtp_message *m = conv->messages[i];
+
+		if (!m || !m->text || (m->role != CGTP_ROLE_USER && m->role != CGTP_ROLE_ASSISTANT))
+			return CGTP_ERR_INVALID;
+		if (m->id == 0)
+			seen_unsaved = 1;
+		else if (seen_unsaved)
+			return CGTP_ERR_INVALID;
+	}
+	return CGTP_OK;
+}
+
+cgtp_err cgtp_storage_save(cgtp_storage *st, cgtp_conversation *conv)
+{
+	sqlite3_stmt *stmt = NULL;
+	int64_t conv_id;
+	int64_t next_seq = 1;
+	int64_t *new_ids = NULL;
+	size_t i;
+	cgtp_err err;
+
+	if (!st)
+		return CGTP_ERR_INVALID;
+	err = validate(conv);
+	if (err != CGTP_OK) {
+		snprintf(st->error, sizeof st->error, "invalid conversation structure");
+		return err;
+	}
+	new_ids = calloc(conv->count ? conv->count : 1, sizeof *new_ids);
+	if (!new_ids)
+		return CGTP_ERR_NOMEM;
+
+	err = tx_begin(st);
+	if (err != CGTP_OK)
+		goto out;
+
+	conv_id = conv->id;
+	if (conv_id == 0) {
+		err = prepare(st, "INSERT INTO conversations (title, model, created_at, updated_at) VALUES (?,?,?,?)",
+		              &stmt);
+		if (err != CGTP_OK)
+			goto rollback;
+		sqlite3_bind_text(stmt, 1, conv->title, -1, SQLITE_STATIC);
+		sqlite3_bind_text(stmt, 2, conv->model ? conv->model : "", -1, SQLITE_STATIC);
+		sqlite3_bind_int64(stmt, 3, (sqlite3_int64)conv->created);
+		sqlite3_bind_int64(stmt, 4, (sqlite3_int64)conv->updated);
+		err = step_done(st, stmt, "inserting conversation");
+		sqlite3_finalize(stmt);
+		stmt = NULL;
+		if (err != CGTP_OK)
+			goto rollback;
+		conv_id = sqlite3_last_insert_rowid(st->db);
+	} else {
+		err = prepare(st, "UPDATE conversations SET title=?, model=?, updated_at=? WHERE id=?", &stmt);
+		if (err != CGTP_OK)
+			goto rollback;
+		sqlite3_bind_text(stmt, 1, conv->title, -1, SQLITE_STATIC);
+		sqlite3_bind_text(stmt, 2, conv->model ? conv->model : "", -1, SQLITE_STATIC);
+		sqlite3_bind_int64(stmt, 3, (sqlite3_int64)conv->updated);
+		sqlite3_bind_int64(stmt, 4, (sqlite3_int64)conv_id);
+		err = step_done(st, stmt, "updating conversation");
+		sqlite3_finalize(stmt);
+		stmt = NULL;
+		if (err == CGTP_OK && sqlite3_changes(st->db) != 1) {
+			snprintf(st->error, sizeof st->error, "conversation %lld does not exist", (long long)conv_id);
+			err = CGTP_ERR_NOT_FOUND;
+		}
+		if (err != CGTP_OK)
+			goto rollback;
+
+		err = prepare(st, "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE conversation_id=?", &stmt);
+		if (err != CGTP_OK)
+			goto rollback;
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)conv_id);
+		if (sqlite3_step(stmt) == SQLITE_ROW)
+			next_seq = sqlite3_column_int64(stmt, 0) + 1;
+		sqlite3_finalize(stmt);
+		stmt = NULL;
+	}
+
+	err = prepare(st, "INSERT INTO messages (conversation_id, seq, role, content, created_at) VALUES (?,?,?,?,?)",
+	              &stmt);
+	if (err != CGTP_OK)
+		goto rollback;
+	for (i = 0; i < conv->count; i++) {
+		const cgtp_message *m = conv->messages[i];
+
+		if (m->id != 0)
+			continue;
+		sqlite3_reset(stmt);
+		sqlite3_clear_bindings(stmt);
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)conv_id);
+		sqlite3_bind_int64(stmt, 2, (sqlite3_int64)next_seq++);
+		sqlite3_bind_text(stmt, 3, (int)m->role == CGTP_ROLE_USER ? "user" : "assistant", -1, SQLITE_STATIC);
+		sqlite3_bind_text(stmt, 4, m->text, (int)m->len, SQLITE_STATIC);
+		sqlite3_bind_int64(stmt, 5, (sqlite3_int64)m->timestamp);
+		err = step_done(st, stmt, "inserting message");
+		if (err != CGTP_OK)
+			goto rollback;
+		new_ids[i] = sqlite3_last_insert_rowid(st->db);
+	}
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+
+	err = tx_commit(st);
+	if (err != CGTP_OK)
+		goto out;
+
+	conv->id = conv_id;
+	for (i = 0; i < conv->count; i++) {
+		if (new_ids[i] != 0)
+			conv->messages[i]->id = new_ids[i];
+	}
+	goto out;
+
+rollback:
+	if (stmt)
+		sqlite3_finalize(stmt);
+	tx_rollback(st);
+out:
+	free(new_ids);
+	return err;
+}
+
+cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_conversation *conv = NULL;
+	cgtp_err err;
+
+	if (!st || !out)
+		return CGTP_ERR_INVALID;
+	*out = NULL;
+	/* A read transaction gives a consistent snapshot of both tables. */
+	err = exec(st, "BEGIN");
+	if (err != CGTP_OK)
+		return err;
+
+	err = prepare(st, "SELECT title, model, created_at, updated_at FROM conversations WHERE id=?", &stmt);
+	if (err != CGTP_OK)
+		goto out;
+	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+	if (sqlite3_step(stmt) != SQLITE_ROW) {
+		snprintf(st->error, sizeof st->error, "conversation %lld not found", (long long)id);
+		err = CGTP_ERR_NOT_FOUND;
+		goto out;
+	}
+	conv = cgtp_conversation_new((const char *)sqlite3_column_text(stmt, 1));
+	if (!conv) {
+		err = CGTP_ERR_NOMEM;
+		goto out;
+	}
+	if (cgtp_conversation_set_title(conv, (const char *)sqlite3_column_text(stmt, 0)) != CGTP_OK) {
+		err = CGTP_ERR_NOMEM;
+		goto out;
+	}
+	conv->id = id;
+	conv->created = (time_t)sqlite3_column_int64(stmt, 2);
+	conv->updated = (time_t)sqlite3_column_int64(stmt, 3);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+
+	err = prepare(st, "SELECT id, role, content, created_at FROM messages WHERE conversation_id=? ORDER BY seq", &stmt);
+	if (err != CGTP_OK)
+		goto out;
+	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		cgtp_role role;
+		cgtp_message *msg;
+		const char *text = (const char *)sqlite3_column_text(stmt, 2);
+		int len = sqlite3_column_bytes(stmt, 2);
+
+		if (cgtp_role_parse((const char *)sqlite3_column_text(stmt, 1), &role) != CGTP_OK) {
+			snprintf(st->error, sizeof st->error, "message %lld has an invalid role",
+			         (long long)sqlite3_column_int64(stmt, 0));
+			err = CGTP_ERR_STORAGE;
+			goto out;
+		}
+		msg = cgtp_message_new(role, text ? text : "", (size_t)len, (time_t)sqlite3_column_int64(stmt, 3));
+		if (!msg) {
+			err = CGTP_ERR_NOMEM;
+			goto out;
+		}
+		msg->id = sqlite3_column_int64(stmt, 0);
+		if (cgtp_conversation_add(conv, msg) != CGTP_OK) {
+			cgtp_message_free(msg);
+			err = CGTP_ERR_NOMEM;
+			goto out;
+		}
+	}
+	conv->title_set = 1;
+	*out = conv;
+	conv = NULL;
+
+out:
+	if (stmt)
+		sqlite3_finalize(stmt);
+	sqlite3_exec(st->db, "ROLLBACK", NULL, NULL, NULL);
+	cgtp_conversation_free(conv);
+	return err;
+}
+
+cgtp_err cgtp_storage_clear_messages(cgtp_storage *st, int64_t id, time_t now)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err = tx_begin(st);
+
+	if (err != CGTP_OK)
+		return err;
+	err = prepare(st, "DELETE FROM messages WHERE conversation_id=?", &stmt);
+	if (err == CGTP_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+		err = step_done(st, stmt, "deleting messages");
+	}
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (err == CGTP_OK)
+		err = prepare(st, "UPDATE conversations SET updated_at=? WHERE id=?", &stmt);
+	if (err == CGTP_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)now);
+		sqlite3_bind_int64(stmt, 2, (sqlite3_int64)id);
+		err = step_done(st, stmt, "updating conversation");
+		if (err == CGTP_OK && sqlite3_changes(st->db) != 1)
+			err = CGTP_ERR_NOT_FOUND;
+	}
+	sqlite3_finalize(stmt);
+	if (err != CGTP_OK) {
+		tx_rollback(st);
+		return err;
+	}
+	return tx_commit(st);
+}
+
+cgtp_err cgtp_storage_delete(cgtp_storage *st, int64_t id)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err = tx_begin(st);
+
+	if (err != CGTP_OK)
+		return err;
+	err = prepare(st, "DELETE FROM conversations WHERE id=?", &stmt);
+	if (err == CGTP_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+		err = step_done(st, stmt, "deleting conversation");
+	}
+	sqlite3_finalize(stmt);
+	if (err != CGTP_OK) {
+		tx_rollback(st);
+		return err;
+	}
+	return tx_commit(st);
+}
+
+cgtp_err cgtp_storage_list(cgtp_storage *st, cgtp_conv_summary **out, size_t *count)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_conv_summary *list = NULL;
+	size_t n = 0;
+	size_t cap = 0;
+	cgtp_err err;
+
+	if (!st || !out || !count)
+		return CGTP_ERR_INVALID;
+	*out = NULL;
+	*count = 0;
+	err = prepare(st,
+	              "SELECT c.id, c.title, c.updated_at,"
+	              " (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id)"
+	              " FROM conversations c ORDER BY c.updated_at DESC, c.id DESC",
+	              &stmt);
+	if (err != CGTP_OK)
+		return err;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		const char *title = (const char *)sqlite3_column_text(stmt, 1);
+		size_t tlen = title ? strlen(title) : 0;
+
+		if (n == cap) {
+			size_t ncap = cap ? cap * 2 : 16;
+			cgtp_conv_summary *nl = realloc(list, ncap * sizeof *nl);
+
+			if (!nl) {
+				err = CGTP_ERR_NOMEM;
+				goto fail;
+			}
+			list = nl;
+			cap = ncap;
+		}
+		list[n].id = sqlite3_column_int64(stmt, 0);
+		list[n].updated = (time_t)sqlite3_column_int64(stmt, 2);
+		list[n].messages = (size_t)sqlite3_column_int64(stmt, 3);
+		list[n].title = malloc(tlen + 1);
+		if (!list[n].title) {
+			err = CGTP_ERR_NOMEM;
+			goto fail;
+		}
+		memcpy(list[n].title, title ? title : "", tlen + 1);
+		n++;
+	}
+	sqlite3_finalize(stmt);
+	*out = list;
+	*count = n;
+	return CGTP_OK;
+
+fail:
+	sqlite3_finalize(stmt);
+	cgtp_storage_free_list(list, n);
+	return err;
+}
+
+void cgtp_storage_free_list(cgtp_conv_summary *list, size_t count)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++)
+		free(list[i].title);
+	free(list);
+}

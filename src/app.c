@@ -18,6 +18,7 @@
 #include "config.h"
 #include "conversation.h"
 #include "provider.h"
+#include "storage.h"
 #include "tui.h"
 
 #define POLL_IDLE_MS 100
@@ -37,6 +38,7 @@ struct app {
 	cgtp_api *api;
 
 	cgtp_conversation *conv;
+	cgtp_storage *store;   /* NULL when persistence is unavailable */
 	cgtp_message *pending; /* assistant reply being streamed */
 	int awaiting;          /* a request is in flight until its terminal event */
 	unsigned generation;
@@ -106,14 +108,46 @@ static void show_conversation(struct app *app)
 
 static cgtp_err refresh_list(struct app *app)
 {
-	(void)app;
-	return CGTP_OK;
+	cgtp_conv_summary *list = NULL;
+	cgtp_ui_conv *items;
+	size_t count = 0;
+	size_t i;
+	cgtp_err err;
+
+	if (!app->store)
+		return CGTP_OK;
+	err = cgtp_storage_list(app->store, &list, &count);
+	if (err != CGTP_OK)
+		return err;
+	items = calloc(count ? count : 1, sizeof *items);
+	if (!items) {
+		cgtp_storage_free_list(list, count);
+		return CGTP_ERR_NOMEM;
+	}
+	for (i = 0; i < count; i++) {
+		items[i].id = list[i].id;
+		items[i].title = list[i].title;
+		items[i].updated = list[i].updated;
+		items[i].messages = list[i].messages;
+	}
+	err = app->ui->set_conversations(app->tui, items, count, app->conv ? app->conv->id : 0);
+	free(items);
+	cgtp_storage_free_list(list, count);
+	return err;
 }
 
+/* Saves the conversation; a conversation without messages is not stored. */
 static cgtp_err persist(struct app *app)
 {
-	(void)app;
-	return CGTP_OK;
+	cgtp_err err;
+
+	if (!app->store || (app->conv->id == 0 && app->conv->count == 0))
+		return CGTP_OK;
+	err = cgtp_storage_save(app->store, app->conv);
+	if (err != CGTP_OK)
+		notice(app, "Warning: the conversation could not be saved: %s",
+		       cgtp_storage_errmsg(app->store));
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -155,6 +189,7 @@ static cgtp_err add_user_message(struct app *app, const char *text, size_t len)
 
 	if (!msg)
 		return CGTP_ERR_NOMEM;
+	cgtp_conversation_set_model(app->conv, app->cfg.model);
 	err = cgtp_conversation_add(app->conv, msg);
 	if (err != CGTP_OK) {
 		cgtp_message_free(msg);
@@ -209,9 +244,6 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 	app->awaiting = 0;
 	app->ui->set_busy(app->tui, 0);
 	finish_pending(app);
-	if (persist(app) != CGTP_OK)
-		notice(app, "Warning: the conversation could not be saved");
-	refresh_list(app);
 
 	if (ev->type == CGTP_API_EV_DONE) {
 		if (res->output_tokens > 0)
@@ -237,6 +269,8 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 			notice(app, "Error: %s\nUse /retry to send the last message again.", why);
 		update_status(app, "error");
 	}
+	persist(app);
+	refresh_list(app);
 }
 
 static void drain_api(struct app *app)
@@ -284,19 +318,76 @@ static cgtp_err new_conversation(struct app *app)
 	return CGTP_OK;
 }
 
+static void open_conversation(struct app *app, int64_t id)
+{
+	cgtp_conversation *conv = NULL;
+	cgtp_err err;
+
+	if (!app->store || (app->conv && app->conv->id == id))
+		return;
+	err = cgtp_storage_load(app->store, id, &conv);
+	if (err != CGTP_OK) {
+		notice(app, "Error: could not open the conversation: %s", cgtp_storage_errmsg(app->store));
+		return;
+	}
+	cgtp_conversation_free(app->conv);
+	app->conv = conv;
+	show_conversation(app);
+	refresh_list(app);
+}
+
+/* Deletes a stored conversation; falls back to the newest one or a fresh one. */
+static void delete_conversation(struct app *app, int64_t id)
+{
+	cgtp_err err;
+
+	if (!app->store)
+		return;
+	if (id == 0) {
+		notice(app, "This conversation has not been saved yet.");
+		return;
+	}
+	err = cgtp_storage_delete(app->store, id);
+	if (err != CGTP_OK) {
+		notice(app, "Error: could not delete the conversation: %s", cgtp_storage_errmsg(app->store));
+		return;
+	}
+	if (app->conv && app->conv->id == id) {
+		cgtp_conv_summary *list = NULL;
+		size_t count = 0;
+		cgtp_conversation *next = NULL;
+
+		if (cgtp_storage_list(app->store, &list, &count) == CGTP_OK && count > 0)
+			cgtp_storage_load(app->store, list[0].id, &next);
+		cgtp_storage_free_list(list, count);
+		if (!next)
+			next = cgtp_conversation_new(app->cfg.model);
+		if (!next) {
+			notice(app, "Error: out of memory");
+			return;
+		}
+		cgtp_conversation_free(app->conv);
+		app->conv = next;
+		show_conversation(app);
+	}
+	refresh_list(app);
+}
+
 static void cmd_help(struct app *app)
 {
 	info(app,
 	     "**Commands**\n\n"
 	     "- `/new` start a new conversation\n"
 	     "- `/clear` remove all messages of this conversation\n"
+	     "- `/title text` rename this conversation\n"
+	     "- `/delete` delete this conversation\n"
 	     "- `/retry` send the last message again after an error\n"
 	     "- `/model [name]` show or change the model\n"
 	     "- `/quit` leave\n\n"
 	     "**Keys**\n\n"
 	     "- `Enter` send, `Alt+Enter` or `Ctrl+J` new line\n"
 	     "- `Esc` stop generating, or switch to normal mode (`j` `k` `g` `G` scroll, `y` copy code, `i` back)\n"
-	     "- `Ctrl+N` new conversation, `Ctrl+L` redraw, `PgUp`/`PgDn` scroll\n"
+	     "- `Ctrl+N` new conversation, `Ctrl+B` conversation list, `Ctrl+L` redraw, `PgUp`/`PgDn` scroll\n"
 	     "- `Ctrl+Y` copy the last code block, `Ctrl+C` stop or quit");
 }
 
@@ -324,10 +415,27 @@ static void handle_command(struct app *app, const char *line)
 		if (new_conversation(app) != CGTP_OK)
 			notice(app, "Error: could not create a conversation");
 	} else if (strcmp(cmd, "/clear") == 0) {
+		if (app->store && app->conv->id != 0 &&
+		    cgtp_storage_clear_messages(app->store, app->conv->id, time(NULL)) != CGTP_OK) {
+			notice(app, "Error: could not clear the conversation: %s", cgtp_storage_errmsg(app->store));
+			return;
+		}
 		cgtp_conversation_clear(app->conv);
-		persist(app);
 		show_conversation(app);
 		refresh_list(app);
+	} else if (strcmp(cmd, "/title") == 0) {
+		if (!*arg) {
+			notice(app, "Usage: /title new title");
+		} else if (cgtp_conversation_set_title(app->conv, arg) == CGTP_OK) {
+			persist(app);
+			update_status(app, NULL);
+			refresh_list(app);
+		}
+	} else if (strcmp(cmd, "/delete") == 0) {
+		if (!app->store)
+			notice(app, "Conversations are not being saved, nothing to delete.");
+		else
+			delete_conversation(app, app->conv->id);
 	} else if (strcmp(cmd, "/model") == 0) {
 		if (!*arg) {
 			notice(app, "Current model: %s", app->cfg.model);
@@ -379,8 +487,7 @@ static void handle_submit(struct app *app, const char *text)
 		notice(app, "Error: could not add the message: %s", cgtp_strerror(err));
 		return;
 	}
-	if (persist(app) != CGTP_OK)
-		notice(app, "Warning: the conversation could not be saved");
+	persist(app);
 	refresh_list(app);
 	start_request(app);
 }
@@ -405,7 +512,17 @@ static void handle_event(struct app *app, const cgtp_ui_event *ev)
 			notice(app, "Error: could not create a conversation");
 		break;
 	case CGTP_UI_EV_SWITCH:
+		if (app->awaiting)
+			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+		else
+			open_conversation(app, ev->id);
+		break;
 	case CGTP_UI_EV_DELETE:
+		if (app->awaiting)
+			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+		else
+			delete_conversation(app, ev->id);
+		break;
 	case CGTP_UI_EV_NONE:
 		break;
 	}
@@ -528,7 +645,25 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		goto out;
 	}
 
-	app.conv = cgtp_conversation_new(app.cfg.model);
+	app.conv = NULL;
+	if (app.cfg.database == NULL || *app.cfg.database != '\0') {
+		char path[1024];
+
+		errbuf[0] = '\0';
+		if (cgtp_config_database_path(&app.cfg, path, sizeof path) == CGTP_OK &&
+		    cgtp_storage_open(path, &app.store, errbuf, sizeof errbuf) == CGTP_OK) {
+			cgtp_conv_summary *list = NULL;
+			size_t count = 0;
+
+			if (cgtp_storage_list(app.store, &list, &count) == CGTP_OK && count > 0)
+				cgtp_storage_load(app.store, list[0].id, &app.conv);
+			cgtp_storage_free_list(list, count);
+		} else {
+			app.store = NULL;
+		}
+	}
+	if (!app.conv)
+		app.conv = cgtp_conversation_new(app.cfg.model);
 	if (!app.conv) {
 		app.ui->close(app.tui);
 		app.tui = NULL;
@@ -536,6 +671,9 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		goto out;
 	}
 	show_conversation(&app);
+	refresh_list(&app);
+	if (!app.store)
+		notice(&app, "Conversations will not be saved: %s", errbuf[0] ? errbuf : "storage is disabled");
 	if (!app.cfg.api_key)
 		notice(&app, "No API key found. Set the ANTHROPIC_API_KEY environment variable, then restart.");
 
@@ -555,6 +693,7 @@ out:
 		app.provider_iface->destroy(app.provider);
 	cgtp_message_free(app.pending);
 	cgtp_conversation_free(app.conv);
+	cgtp_storage_close(app.store);
 	cgtp_config_free(&app.cfg);
 	return rc;
 }
