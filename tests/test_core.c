@@ -1,0 +1,459 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026 cGTP contributors
+ *
+ * Core tests: message serialisation, SSE parsing, queue and provider
+ * interface initialisation.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <threads.h>
+#include <time.h>
+
+#include "json.h"
+#include "api.h"
+#include "message.h"
+#include "module.h"
+#include "provider.h"
+#include "stream.h"
+
+static int failures;
+
+#define CHECK(cond) \
+	do { \
+		if (!(cond)) { \
+			fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); \
+			failures++; \
+		} \
+	} while (0)
+
+/* ------------------------------------------------------------------ */
+/* Messages and JSON                                                  */
+/* ------------------------------------------------------------------ */
+
+static void test_message_roundtrip(void)
+{
+	const char *tricky = "line1\nline2 \"quoted\" \\ back\ttab \xE2\x82\xAC \xF0\x9F\x98\x80 \x01";
+	cgtp_message *msg = cgtp_message_new(CGTP_ROLE_ASSISTANT, tricky, strlen(tricky), 1700000000);
+	cgtp_message *back = NULL;
+	cgtp_buf buf;
+
+	CHECK(msg != NULL);
+	cgtp_buf_init(&buf);
+	CHECK(cgtp_message_to_json(msg, &buf) == CGTP_OK);
+	CHECK(cgtp_message_from_json(buf.data, buf.len, &back) == CGTP_OK);
+	CHECK(back && back->role == CGTP_ROLE_ASSISTANT);
+	CHECK(back && back->len == msg->len && memcmp(back->text, msg->text, msg->len) == 0);
+	CHECK(back && back->timestamp == 1700000000);
+
+	cgtp_message_free(back);
+	cgtp_message_free(msg);
+	cgtp_buf_free(&buf);
+}
+
+static void test_message_rejects_bad_json(void)
+{
+	cgtp_message *msg = NULL;
+	const char *bad[] = {
+		"", "{", "{\"role\":\"user\"}", "{\"role\":\"robot\",\"content\":\"x\"}",
+		"{\"role\":\"user\",\"content\":5}", "{\"role\":\"user\",\"content\":\"x\"} trailing",
+		"{\"role\":\"user\",\"content\":\"\\ud800\"}", "[1,2"
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+		CHECK(cgtp_message_from_json(bad[i], strlen(bad[i]), &msg) != CGTP_OK);
+		CHECK(msg == NULL);
+	}
+}
+
+static void test_json_parse(void)
+{
+	const char *doc = "{\"a\":[1,2.5,-3e2,true,false,null],\"s\":\"caf\\u00e9 \\ud83d\\ude00\",\"o\":{\"k\":\"v\"}}";
+	cgtp_json *root = NULL;
+	const cgtp_json *a;
+	size_t len = 0;
+	const char *s;
+
+	CHECK(cgtp_json_parse(doc, strlen(doc), &root) == CGTP_OK);
+	a = cgtp_json_get(root, "a");
+	CHECK(cgtp_json_size(a) == 6);
+	CHECK(cgtp_json_number(cgtp_json_at(a, 1)) == 2.5);
+	CHECK(cgtp_json_number(cgtp_json_at(a, 2)) == -300.0);
+	CHECK(cgtp_json_bool(cgtp_json_at(a, 3)) == 1);
+	CHECK(cgtp_json_typeof(cgtp_json_at(a, 5)) == CGTP_JSON_NULL);
+	s = cgtp_json_string(cgtp_json_get(root, "s"), &len);
+	CHECK(s && strcmp(s, "caf\xC3\xA9 \xF0\x9F\x98\x80") == 0);
+	CHECK(strcmp(cgtp_json_string(cgtp_json_get(cgtp_json_get(root, "o"), "k"), NULL), "v") == 0);
+	CHECK(cgtp_json_get(root, "missing") == NULL);
+	cgtp_json_free(root);
+
+	{
+		char deep[200];
+
+		memset(deep, '[', sizeof deep);
+		CHECK(cgtp_json_parse(deep, sizeof deep, &root) == CGTP_ERR_PARSE);
+	}
+}
+
+static void test_json_writer_repairs_utf8(void)
+{
+	cgtp_buf buf;
+
+	cgtp_buf_init(&buf);
+	CHECK(cgtp_json_write_string(&buf, "a\xFF" "b", 3) == CGTP_OK);
+	CHECK(strcmp(buf.data, "\"a\xEF\xBF\xBD" "b\"") == 0);
+	cgtp_buf_free(&buf);
+}
+
+/* ------------------------------------------------------------------ */
+/* SSE                                                                */
+/* ------------------------------------------------------------------ */
+
+struct collected {
+	char log[2048];
+	int count;
+	int stop_at;
+};
+
+static int collect(void *userdata, const cgtp_sse_event *ev)
+{
+	struct collected *c = userdata;
+	size_t used = strlen(c->log);
+
+	snprintf(c->log + used, sizeof c->log - used, "[%s|%s|%s]", ev->event, ev->data, ev->id);
+	c->count++;
+	return c->stop_at && c->count >= c->stop_at;
+}
+
+static const char sse_stream[] =
+	"\xEF\xBB\xBF: comment\r\n"
+	"event: message_start\r\n"
+	"data: {\"a\":1}\r\n"
+	"\r\n"
+	"data: line one\n"
+	"data: line two\n"
+	"id: 42\n"
+	"\n"
+	"event: ping\r"
+	"data:no-space\r"
+	"\r"
+	"data\n"
+	"\n"
+	"event: dropped\n"
+	"data: never finished";
+
+static void run_sse(size_t chunk, struct collected *out)
+{
+	cgtp_sse *sse = cgtp_sse_new(collect, out);
+	size_t total = sizeof sse_stream - 1;
+	size_t pos = 0;
+
+	memset(out, 0, sizeof *out);
+	CHECK(sse != NULL);
+	while (pos < total) {
+		size_t n = total - pos < chunk ? total - pos : chunk;
+
+		CHECK(cgtp_sse_feed(sse, sse_stream + pos, n) == CGTP_OK);
+		pos += n;
+	}
+	CHECK(cgtp_sse_pending(sse) == 1);
+	cgtp_sse_free(sse);
+}
+
+static void test_sse_chunking(void)
+{
+	struct collected whole;
+	struct collected piece;
+	size_t chunk;
+
+	run_sse(sizeof sse_stream, &whole);
+	CHECK(whole.count == 4);
+	CHECK(strstr(whole.log, "[message_start|{\"a\":1}|]") != NULL);
+	CHECK(strstr(whole.log, "[message|line one\nline two|42]") != NULL);
+	CHECK(strstr(whole.log, "[ping|no-space|42]") != NULL);
+	CHECK(strstr(whole.log, "[message||42]") != NULL);
+	CHECK(strstr(whole.log, "dropped") == NULL);
+
+	for (chunk = 1; chunk <= 7; chunk++) {
+		run_sse(chunk, &piece);
+		CHECK(strcmp(piece.log, whole.log) == 0);
+	}
+}
+
+static void test_sse_stop(void)
+{
+	struct collected c;
+	cgtp_sse *sse;
+	const char *two = "data: 1\n\ndata: 2\n\n";
+
+	memset(&c, 0, sizeof c);
+	c.stop_at = 1;
+	sse = cgtp_sse_new(collect, &c);
+	CHECK(cgtp_sse_feed(sse, two, strlen(two)) == CGTP_ERR_CANCELLED);
+	CHECK(c.count == 1);
+	cgtp_sse_free(sse);
+}
+
+/* ------------------------------------------------------------------ */
+/* Queue                                                              */
+/* ------------------------------------------------------------------ */
+
+#define QUEUE_ITEMS 1000
+
+static int producer(void *arg)
+{
+	cgtp_queue *q = arg;
+	int i;
+
+	for (i = 1; i <= QUEUE_ITEMS; i++) {
+		int *value = malloc(sizeof *value);
+
+		*value = i;
+		if (cgtp_queue_push(q, value) != CGTP_OK)
+			return 1;
+	}
+	return 0;
+}
+
+static void test_queue(void)
+{
+	cgtp_queue *q = NULL;
+	thrd_t thread;
+	int expected = 1;
+	int res = 0;
+	int *item;
+
+	CHECK(cgtp_queue_new(&q) == CGTP_OK);
+	CHECK(cgtp_queue_pop(q, 0) == NULL);
+	CHECK(cgtp_queue_pop(q, 20) == NULL);
+	CHECK(thrd_create(&thread, producer, q) == thrd_success);
+	while (expected <= QUEUE_ITEMS) {
+		item = cgtp_queue_pop(q, 1000);
+		CHECK(item != NULL);
+		if (!item)
+			break;
+		CHECK(*item == expected);
+		expected++;
+		free(item);
+	}
+	thrd_join(thread, &res);
+	CHECK(res == 0);
+	cgtp_queue_close(q);
+	CHECK(cgtp_queue_push(q, &res) == CGTP_ERR_INVALID);
+	cgtp_queue_free(q, free);
+}
+
+/* ------------------------------------------------------------------ */
+/* Provider interface                                                 */
+/* ------------------------------------------------------------------ */
+
+struct sink {
+	int texts;
+	int cancelled;
+};
+
+static int is_cancelled_cb(void *userdata)
+{
+	return ((struct sink *)userdata)->cancelled;
+}
+
+static void on_text(void *userdata, const char *text, size_t len)
+{
+	(void)text;
+	(void)len;
+	((struct sink *)userdata)->texts++;
+}
+
+static void test_provider_interface(void)
+{
+	cgtp_loader *loader = NULL;
+	cgtp_module *module = NULL;
+	const cgtp_provider_iface *iface;
+	cgtp_provider_config config = { NULL, "test-model", 128, "be brief", NULL, 1 };
+	cgtp_provider *provider = NULL;
+	cgtp_chat_message message = { "user", "hello", 5 };
+	cgtp_chat_request request = { &message, 1, NULL };
+	struct sink sink = { 0, 0 };
+	cgtp_provider_callbacks callbacks = { &sink, on_text, NULL, is_cancelled_cb };
+	cgtp_provider_result result;
+
+	CHECK(cgtp_loader_new(NULL, &loader) == CGTP_OK);
+	if (!loader)
+		return;
+	CHECK(cgtp_loader_open(loader, "provider_anthropic", CGTP_MODULE_PROVIDER,
+	                       CGTP_PROVIDER_IFACE_VERSION + 1, &module) == CGTP_ERR_ABI);
+	CHECK(cgtp_loader_open(loader, "provider_anthropic", CGTP_MODULE_TUI,
+	                       CGTP_PROVIDER_IFACE_VERSION, &module) == CGTP_ERR_ABI);
+	CHECK(cgtp_loader_open(loader, "no_such_module", CGTP_MODULE_PROVIDER,
+	                       CGTP_PROVIDER_IFACE_VERSION, &module) == CGTP_ERR_MODULE);
+	CHECK(cgtp_loader_open(loader, "provider_anthropic", CGTP_MODULE_PROVIDER,
+	                       CGTP_PROVIDER_IFACE_VERSION, &module) == CGTP_OK);
+	if (!module) {
+		fprintf(stderr, "loader: %s (path %s)\n", cgtp_loader_last_error(loader),
+		        cgtp_loader_search_path(loader));
+		cgtp_loader_free(loader);
+		return;
+	}
+	iface = cgtp_module_iface(module);
+	CHECK(iface && iface->create && iface->destroy && iface->send && iface->cancel &&
+	      iface->set_api_key && iface->set_model);
+
+	config.max_tokens = 0;
+	CHECK(iface->create(&config, &provider) == CGTP_ERR_INVALID);
+	config.max_tokens = 128;
+	CHECK(iface->create(&config, &provider) == CGTP_OK);
+	CHECK(provider != NULL);
+
+	CHECK(iface->set_model(provider, "") == CGTP_ERR_INVALID);
+	CHECK(iface->set_model(provider, "another-model") == CGTP_OK);
+	CHECK(iface->set_api_key(provider, "bad key\nwith newline") == CGTP_ERR_AUTH);
+
+	/* No key configured: must fail locally without touching the network. */
+	CHECK(iface->send(provider, &request, &callbacks, &result) == CGTP_ERR_AUTH);
+	CHECK(result.code == CGTP_ERR_AUTH && result.message[0] != '\0');
+	CHECK(sink.texts == 0);
+
+	/* A cancelled request aborts before touching the network. */
+	CHECK(iface->set_api_key(provider, "sk-test-not-a-real-key") == CGTP_OK);
+	sink.cancelled = 1;
+	iface->cancel(provider);
+	CHECK(iface->send(provider, &request, &callbacks, &result) == CGTP_ERR_CANCELLED);
+	sink.cancelled = 0;
+
+	iface->destroy(provider);
+	cgtp_loader_free(loader);
+}
+
+/* ------------------------------------------------------------------ */
+/* API worker with a fake provider                                    */
+/* ------------------------------------------------------------------ */
+
+static int fake_mode; /* 0: answer, 1: block until cancelled */
+
+static cgtp_err fake_create(const cgtp_provider_config *c, cgtp_provider **out)
+{
+	(void)c;
+	*out = (cgtp_provider *)&fake_mode;
+	return CGTP_OK;
+}
+
+static void fake_destroy(cgtp_provider *p)
+{
+	(void)p;
+}
+
+static cgtp_err fake_set(cgtp_provider *p, const char *v)
+{
+	(void)p;
+	(void)v;
+	return CGTP_OK;
+}
+
+static cgtp_err fake_send(cgtp_provider *p, const cgtp_chat_request *req,
+                          const cgtp_provider_callbacks *cb, cgtp_provider_result *res)
+{
+	struct timespec tick = { 0, 5000000L };
+
+	(void)p;
+	memset(res, 0, sizeof *res);
+	if (fake_mode == 0) {
+		cb->on_text(cb->userdata, "Hel", 3);
+		cb->on_text(cb->userdata, "lo ", 3);
+		cb->on_text(cb->userdata, req->messages[req->count - 1].text,
+		            req->messages[req->count - 1].len);
+		snprintf(res->stop_reason, sizeof res->stop_reason, "end_turn");
+		return CGTP_OK;
+	}
+	while (!cb->is_cancelled(cb->userdata))
+		thrd_sleep(&tick, NULL);
+	snprintf(res->message, sizeof res->message, "stopped");
+	return CGTP_ERR_CANCELLED;
+}
+
+static void fake_cancel(cgtp_provider *p)
+{
+	(void)p;
+}
+
+static const cgtp_provider_iface fake_iface = {
+	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel
+};
+
+static cgtp_api_event *wait_event(cgtp_api *api)
+{
+	struct timespec tick = { 0, 2000000L };
+	int i;
+
+	for (i = 0; i < 2000; i++) {
+		cgtp_api_event *ev = cgtp_api_poll(api);
+
+		if (ev)
+			return ev;
+		thrd_sleep(&tick, NULL);
+	}
+	return NULL;
+}
+
+static void test_api_worker(void)
+{
+	cgtp_provider *provider = NULL;
+	cgtp_api *api = NULL;
+	cgtp_chat_message msg = { "user", "world", 5 };
+	cgtp_api_event *ev;
+	char text[64] = "";
+	unsigned gen = 0;
+	unsigned gen2 = 0;
+
+	CHECK(fake_iface.create(NULL, &provider) == CGTP_OK);
+	CHECK(cgtp_api_new(&fake_iface, provider, &api) == CGTP_OK);
+
+	fake_mode = 0;
+	CHECK(cgtp_api_submit(api, &msg, 1, NULL, &gen) == CGTP_OK);
+	while ((ev = wait_event(api)) != NULL) {
+		int terminal = ev->type == CGTP_API_EV_DONE || ev->type == CGTP_API_EV_ERROR;
+
+		CHECK(ev->generation == gen);
+		if (ev->type == CGTP_API_EV_TEXT)
+			strncat(text, ev->text, ev->len);
+		if (ev->type == CGTP_API_EV_DONE)
+			CHECK(strcmp(ev->result.stop_reason, "end_turn") == 0);
+		cgtp_api_event_free(ev);
+		if (terminal)
+			break;
+	}
+	CHECK(strcmp(text, "Hello world") == 0);
+	CHECK(cgtp_api_busy(api) == 0);
+
+	fake_mode = 1;
+	CHECK(cgtp_api_submit(api, &msg, 1, "sys", &gen2) == CGTP_OK);
+	CHECK(gen2 == gen + 1);
+	CHECK(cgtp_api_submit(api, &msg, 1, NULL, NULL) == CGTP_ERR_BUSY);
+	cgtp_api_cancel(api);
+	ev = wait_event(api);
+	CHECK(ev && ev->type == CGTP_API_EV_ERROR && ev->result.code == CGTP_ERR_CANCELLED);
+	cgtp_api_event_free(ev);
+
+	/* Freeing while a request is running must cancel it and join the worker. */
+	CHECK(cgtp_api_submit(api, &msg, 1, NULL, NULL) == CGTP_OK);
+	cgtp_api_free(api);
+}
+
+int main(void)
+{
+	test_message_roundtrip();
+	test_message_rejects_bad_json();
+	test_json_parse();
+	test_json_writer_repairs_utf8();
+	test_sse_chunking();
+	test_sse_stop();
+	test_queue();
+	test_provider_interface();
+	test_api_worker();
+	if (failures) {
+		fprintf(stderr, "%d check(s) failed\n", failures);
+		return 1;
+	}
+	printf("core tests passed\n");
+	return 0;
+}

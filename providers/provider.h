@@ -1,0 +1,91 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026 cGTP contributors
+ *
+ * Provider module ABI. A provider turns a conversation into a streamed
+ * model response. Providers are loaded at runtime and never touch the
+ * terminal or the conversation storage.
+ *
+ * Threading contract
+ *  - create/destroy/set_* are called from the UI thread while no request
+ *    is in flight.
+ *  - send() blocks and runs on the API worker thread; its callbacks are
+ *    invoked on that same thread and must be quick.
+ *  - cancel() may be called from any thread at any time. It is only a hint
+ *    that wakes blocking waits; the authoritative cancellation state is
+ *    callbacks->is_cancelled(), which send() must poll regularly (at least
+ *    every few hundred milliseconds) and honour by returning
+ *    CGTP_ERR_CANCELLED. Providers must not latch cancel() themselves, so a
+ *    late cancel can never abort the next request.
+ */
+#ifndef CGTP_PROVIDER_H
+#define CGTP_PROVIDER_H
+
+#include <stddef.h>
+
+#include "module.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CGTP_PROVIDER_IFACE_VERSION 1u
+
+typedef struct cgtp_provider cgtp_provider;
+
+typedef struct cgtp_provider_config {
+	const char *api_key;       /* may be NULL; can be set later */
+	const char *model;
+	int max_tokens;
+	const char *system_prompt; /* may be NULL or empty */
+	const char *base_url;      /* NULL selects the provider default */
+	int streaming;             /* non-zero: use server-sent events */
+} cgtp_provider_config;
+
+typedef struct cgtp_chat_message {
+	const char *role; /* "user" or "assistant" */
+	const char *text;
+	size_t len;
+} cgtp_chat_message;
+
+typedef struct cgtp_chat_request {
+	const cgtp_chat_message *messages;
+	size_t count;
+	const char *system_prompt; /* NULL: use the configured one */
+} cgtp_chat_request;
+
+typedef struct cgtp_provider_callbacks {
+	void *userdata;
+	/* Incremental assistant text (UTF-8, may split characters never). */
+	void (*on_text)(void *userdata, const char *text, size_t len);
+	/* Optional progress message, e.g. "rate limited, retrying in 5s". */
+	void (*on_notice)(void *userdata, const char *message);
+	/* Returns non-zero once the user asked to stop this request. May be NULL. */
+	int (*is_cancelled)(void *userdata);
+} cgtp_provider_callbacks;
+
+typedef struct cgtp_provider_result {
+	cgtp_err code;         /* same value send() returns */
+	int http_status;       /* 0 when no response was received */
+	int retry_after;       /* seconds suggested by the server, 0 if unknown */
+	long input_tokens;
+	long output_tokens;
+	char stop_reason[32];  /* e.g. "end_turn", "max_tokens" */
+	char message[512];     /* human readable error, empty on success */
+} cgtp_provider_result;
+
+typedef struct cgtp_provider_iface {
+	const char *display_name;
+	cgtp_err (*create)(const cgtp_provider_config *config, cgtp_provider **out);
+	void (*destroy)(cgtp_provider *provider);
+	cgtp_err (*set_api_key)(cgtp_provider *provider, const char *api_key);
+	cgtp_err (*set_model)(cgtp_provider *provider, const char *model);
+	cgtp_err (*send)(cgtp_provider *provider, const cgtp_chat_request *request,
+	                 const cgtp_provider_callbacks *callbacks, cgtp_provider_result *result);
+	void (*cancel)(cgtp_provider *provider);
+} cgtp_provider_iface;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CGTP_PROVIDER_H */

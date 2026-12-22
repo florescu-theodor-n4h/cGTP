@@ -7,6 +7,33 @@ module_lib = shared_library('cgtp_module', 'module.c',
 
 module_dep = declare_dependency(link_with: module_lib, include_directories: inc)
 
+message_lib = shared_library('cgtp_message', 'message.c', 'json.c',
+  include_directories: inc,
+  dependencies: [module_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+message_dep = declare_dependency(link_with: message_lib, include_directories: inc)
+
+stream_lib = shared_library('cgtp_stream', 'stream.c',
+  include_directories: inc,
+  dependencies: [message_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+stream_dep = declare_dependency(link_with: stream_lib, include_directories: inc)
+
+api_lib = shared_library('cgtp_api', 'api.c',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, stream_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+api_dep = declare_dependency(link_with: api_lib, include_directories: inc)
+
 app_mod = shared_library('cgtp_app', 'app.c',
   name_prefix: '',
   include_directories: inc,
