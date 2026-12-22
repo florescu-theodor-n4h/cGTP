@@ -1,7 +1,7 @@
 project('cgtp', 'c',
   version: '0.1.0',
   license: 'AGPL-3.0-or-later',
-  meson_version: '>=1.0.0',
+  meson_version: '>=1.3.0',
   default_options: [
     'c_std=c99',
     'warning_level=3',
@@ -79,6 +79,14 @@ inc = include_directories('.', 'src', 'tui', 'providers')
 # Modules and libraries live in <libdir>/cgtp once installed.
 install_libdir = get_option('libdir') / 'cgtp'
 origin_rpath = '$ORIGIN'
+
+# The executable finds the private libraries relative to itself, so the
+# install stays relocatable for any prefix/bindir/libdir combination.
+fs = import('fs')
+install_prefix = get_option('prefix')
+exe_rpath = '$ORIGIN' / fs.relative_to(
+  install_prefix / install_libdir,
+  install_prefix / get_option('bindir'))
 module_rpath = origin_rpath + (curl_libdir != '' ? ':' + curl_libdir : '')
 
 subdir('src')

@@ -73,4 +73,4 @@ cgtp_exe = executable('cgtp', 'main.c',
   include_directories: inc,
   dependencies: [module_dep],
   install: true,
-  install_rpath: '$ORIGIN/..' / install_libdir)
+  install_rpath: exe_rpath)
