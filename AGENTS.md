@@ -1,0 +1,108 @@
+# AGENTS.md
+
+Guidance for automated coding agents and human contributors working on cgtp.
+Read `PROJECT.md` for the original requirements; this file is the working
+summary. License: AGPL-3.0-or-later (every source file carries an SPDX header).
+
+## What cgtp is
+
+A minimal native C terminal chat client for the Claude API. It is NOT an
+agent: do not add tools, function calling, MCP, shell execution, file access
+or autonomous workflows. Do not add features nobody asked for.
+
+## Build, test, run
+
+```sh
+meson setup build                  # fetches the prettyprint wrap on first run
+ninja -C build
+meson test -C build                # render, core, storage, dynamic-linking
+sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
+./build/src/cgtp --help
+```
+
+- Release build: `meson setup build-release --buildtype=release`.
+- libcurl comes from `-Dcurl_prefix=/opt/curl8-quic`; `-Dcurl_prefix=` uses pkg-config.
+- Run tests under valgrind at `/opt/valgrind/bin/valgrind` (set
+  `VALGRIND_LIB=/opt/valgrind/libexec/valgrind`). Sanitizers are unreliable on
+  this riscv64 kernel (ASan crashes at startup); do not rely on them.
+- The warnings must stay at zero for our code (`warning_level=3`).
+- Live smoke test: point `ANTHROPIC_BASE_URL` at a local mock SSE server and
+  set `CGTP_CONFIG`/`CGTP_DB` to throw-away files; never test with real keys
+  committed anywhere.
+
+## Hard constraints (do not break)
+
+1. C99 baseline (`c_std=c99`). C11 `<threads.h>` is enabled with
+   `-D_ISOC11_SOURCE`, not by raising the language standard. No pthreads,
+   no detached threads. If threads are unavailable the configure step fails.
+2. No POSIX APIs in application code: no `dlopen`, `mkdir`, `getcwd`,
+   `fork`, `poll`, `strncasecmp`, `wcwidth`, signals. Use ISO C plus the
+   allowed libraries. Display widths come from `tui/text.c`.
+   (`-D_XOPEN_SOURCE` only appears through the ncurses pkg-config flags.)
+3. Allowed third-party libraries: libltdl, ncursesw, sqlite3, libcurl, and the
+   `prettyprint` subproject. Anything new needs a Meson wrap or an installed
+   shared library, agreed first.
+4. Everything is dynamically linked. No static libraries, no
+   `default_library=static`, no `prefer_static`. Every `src/` module is a
+   `shared_library`; providers are `shared_module`s loaded through libltdl
+   (never `dlopen` directly).
+5. The UI thread owns the terminal. Background threads never touch ncurses or
+   shared UI state; they only push events on the queue.
+6. Explicit error codes (`cgtp_err`). Check every allocation, write and
+   network result; release resources on all error paths; never swallow API
+   errors; never crash on malformed provider data.
+7. Storage updates are single SQLite transactions. A failed save must leave
+   both the database and the in-memory conversation unchanged.
+8. Never hard-code secrets. Never log API keys.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `src/main.c` | thin executable: creates the loader, opens module `app` |
+| `src/module.[ch]` | module ABI (`cgtp_module_info`), ltdl-based loader |
+| `src/app.[ch]` | controller; loads `tui` and `provider_<name>` modules |
+| `src/api.[ch]` | C11 worker thread + event queue around a provider |
+| `src/stream.[ch]` | incremental SSE parser, thread-safe queue |
+| `src/message`, `json`, `conversation`, `config`, `storage` | data model, JSON, INI config, SQLite |
+| `tui/` | `tui.h` (module interface), ncurses UI, `render.c` (Markdown + prettyprint), `highlight.c`, `input.c`, `text.c` |
+| `providers/provider.h` | provider ABI; `providers/anthropic/` implementation |
+| `tests/` | `test_core`, `test_render`, `test_storage` |
+| `subprojects/` | `prettyprint.wrap` and its Meson overlay |
+| `docs/TIMELINE.md` | project history by phase |
+
+## Conventions
+
+- Style: tabs, Linux-kernel-like braces, `cgtp_` prefix for every exported
+  symbol, `CGTP_API` on exported functions (`-fvisibility=hidden` is on).
+- New module: export `cgtp_module_entry()` via `CGTP_MODULE_ENTRY`, bump the
+  interface version on any ABI change, and add Meson install rules.
+- Ownership is documented in headers. `*_free` functions accept NULL.
+- Model text is untrusted: strip control characters before it reaches the
+  terminal (`sanitize()` in `render.c`) and repair invalid UTF-8.
+- Comments only explain why, never what. No em dashes in source.
+- Add tests for new core behaviour (SSE, storage, config, serialization,
+  provider interface). Keep them small; no elaborate mocks.
+
+## Known gotchas
+
+- `prettyprint` measures text in bytes and a `pp_line` outside a group always
+  breaks; `render.c` therefore lays out placeholder words of the right display
+  width and maps the output back to the real text. Do not feed it raw UTF-8.
+- `<term.h>` and some ncurses names (`clear`, `scroll`, `move`, `border`,
+  `flash`) are macros or functions: avoid them as identifiers in `tui/`.
+- ltdl unloads libncursesw/libtinfo on exit, which makes valgrind report a
+  few internal terminfo caches (about 8 KB) as lost. That is not our leak.
+- The provider must never latch cancellation; the worker passes
+  `is_cancelled` through the callbacks (a late cancel must not hit the next request).
+- Config and database are single files in `$HOME` because directory creation
+  is not available without POSIX.
+
+## Commits and Git
+
+- Commit messages are written in Romanian WITHOUT diacritics, imperative,
+  concise (first line under 72 characters), e.g. `Adauga suport pentru
+  API-ul Anthropic`. Verify with `git log --format=%B | LC_ALL=C grep '[^ -~]'`.
+- One logical change per commit; never commit a broken build; do not amend
+  or force-push; do not commit keys, credentials or personal configuration.
+- Keep `PROJECT.md`, `README.md` and this file in sync with behaviour changes.
