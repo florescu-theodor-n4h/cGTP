@@ -327,7 +327,7 @@ static void ensure_rendered(cgtp_tui *tui, struct view_msg *m)
 
 	if (!m->dirty && m->width == w)
 		return;
-	if (m->role == CGTP_UI_ASSISTANT)
+	if (m->role != CGTP_UI_USER)
 		cgtp_render_markdown(&m->r, m->text ? m->text : "", m->len, w);
 	else
 		cgtp_render_plain(&m->r, m->text ? m->text : "", m->len, w, CGTP_ST_TEXT);
@@ -380,8 +380,10 @@ static void draw_message_row(cgtp_tui *tui, struct view_msg *m, long k, int y, i
 {
 	if (k == 0) {
 		char stamp[16];
-		cgtp_style st = m->role == CGTP_UI_USER ? CGTP_ST_USER : CGTP_ST_ASSISTANT;
-		const char *label = m->role == CGTP_UI_USER ? "You" : "Assistant";
+		cgtp_style st = m->role == CGTP_UI_USER ? CGTP_ST_USER :
+		                m->role == CGTP_UI_INFO ? CGTP_ST_META : CGTP_ST_ASSISTANT;
+		const char *label = m->role == CGTP_UI_USER ? "You" :
+		                    m->role == CGTP_UI_INFO ? "cGTP" : "Assistant";
 		int cx;
 
 		format_time(m->when, stamp, sizeof stamp);
@@ -1152,7 +1154,7 @@ static cgtp_err tui_append_to_last(cgtp_tui *tui, const char *text, size_t len)
 	return CGTP_OK;
 }
 
-static char *dup_clean(const char *s)
+static char *dup_clean(const char *s, int keep_newlines)
 {
 	size_t n = strlen(s);
 	char *out = malloc(n + 1);
@@ -1160,8 +1162,11 @@ static char *dup_clean(const char *s)
 
 	if (!out)
 		return NULL;
-	for (i = 0; i < n; i++)
-		out[i] = (unsigned char)s[i] < 0x20 || s[i] == 0x7F ? ' ' : s[i];
+	for (i = 0; i < n; i++) {
+		int control = (unsigned char)s[i] < 0x20 || s[i] == 0x7F;
+
+		out[i] = control && !(keep_newlines && s[i] == '\n') ? ' ' : s[i];
+	}
 	out[n] = '\0';
 	return out;
 }
@@ -1169,7 +1174,7 @@ static char *dup_clean(const char *s)
 static void tui_set_notice(cgtp_tui *tui, const char *message)
 {
 	free(tui->notice);
-	tui->notice = message ? dup_clean(message) : NULL;
+	tui->notice = message ? dup_clean(message, 1) : NULL;
 	tui->notice_dirty = 1;
 	if (!message)
 		cgtp_rendered_reset(&tui->notice_r);
@@ -1179,7 +1184,7 @@ static void tui_set_notice(cgtp_tui *tui, const char *message)
 static void tui_set_status(cgtp_tui *tui, const char *text)
 {
 	free(tui->status);
-	tui->status = text ? dup_clean(text) : NULL;
+	tui->status = text ? dup_clean(text, 0) : NULL;
 	tui->dirty = 1;
 }
 
@@ -1207,7 +1212,7 @@ static cgtp_err tui_set_conversations(cgtp_tui *tui, const cgtp_ui_conv *list, s
 			entries[i].id = list[i].id;
 			entries[i].updated = list[i].updated;
 			entries[i].messages = list[i].messages;
-			entries[i].title = dup_clean(list[i].title ? list[i].title : "");
+			entries[i].title = dup_clean(list[i].title ? list[i].title : "", 0);
 			if (!entries[i].title) {
 				while (i > 0)
 					free(entries[--i].title);

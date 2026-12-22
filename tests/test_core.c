@@ -12,6 +12,8 @@
 
 #include "json.h"
 #include "api.h"
+#include "config.h"
+#include "conversation.h"
 #include "message.h"
 #include "module.h"
 #include "provider.h"
@@ -439,6 +441,68 @@ static void test_api_worker(void)
 	cgtp_api_free(api);
 }
 
+/* ------------------------------------------------------------------ */
+/* Configuration and conversations                                    */
+/* ------------------------------------------------------------------ */
+
+static void test_config_parse(void)
+{
+	cgtp_config cfg;
+	char err[256];
+	const char *good =
+		"# comment\n"
+		"provider = anthropic\n"
+		"model=claude-test\r\n"
+		"\n"
+		"[ignored section]\n"
+		"max_tokens=2048\n"
+		"theme=light\n"
+		"streaming=off\n"
+		"system_prompt=\"Be brief.\\nBe kind.\"\n"
+		"api_key=sk-abc\n";
+
+	CHECK(cgtp_config_defaults(&cfg) == CGTP_OK);
+	CHECK(cfg.max_tokens == 4096 && cfg.streaming == 1 && strcmp(cfg.theme, "dark") == 0);
+	CHECK(cgtp_config_parse(&cfg, good, strlen(good), err, sizeof err) == CGTP_OK);
+	CHECK(strcmp(cfg.model, "claude-test") == 0);
+	CHECK(cfg.max_tokens == 2048 && cfg.streaming == 0 && strcmp(cfg.theme, "light") == 0);
+	CHECK(cfg.system_prompt && strcmp(cfg.system_prompt, "Be brief.\nBe kind.") == 0);
+	CHECK(cfg.api_key && strcmp(cfg.api_key, "sk-abc") == 0);
+
+	CHECK(cgtp_config_parse(&cfg, "max_tokens=abc\n", 15, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(strstr(err, "line 1") != NULL);
+	CHECK(cgtp_config_parse(&cfg, "model=x\nmax_tokens=0\n", 21, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(strstr(err, "line 2") != NULL);
+	CHECK(cgtp_config_parse(&cfg, "bogus=1\n", 8, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_parse(&cfg, "novalue\n", 8, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_parse(&cfg, "theme=purple\n", 13, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_parse(&cfg, "provider=../evil\n", 17, err, sizeof err) == CGTP_ERR_PARSE);
+	cgtp_config_free(&cfg);
+}
+
+static void test_conversation(void)
+{
+	cgtp_conversation *conv = cgtp_conversation_new("m");
+	const char *long_text = "  # How do I reverse a linked list in a language that has no pointers at all?\nsecond";
+
+	CHECK(conv != NULL);
+	CHECK(strcmp(conv->title, CGTP_DEFAULT_TITLE) == 0);
+	CHECK(cgtp_conversation_auto_title(conv, long_text, strlen(long_text)) == CGTP_OK);
+	CHECK(strncmp(conv->title, "How do I reverse", 16) == 0);
+	CHECK(strstr(conv->title, "\xE2\x80\xA6") != NULL);
+	CHECK(strchr(conv->title, '\n') == NULL);
+	CHECK(cgtp_conversation_auto_title(conv, "other", 5) == CGTP_OK);
+	CHECK(strncmp(conv->title, "How do I", 8) == 0);
+
+	CHECK(cgtp_conversation_add(conv, cgtp_message_new(CGTP_ROLE_USER, "a", 1, 10)) == CGTP_OK);
+	CHECK(cgtp_conversation_add(conv, cgtp_message_new(CGTP_ROLE_ASSISTANT, "b", 1, 20)) == CGTP_OK);
+	CHECK(conv->count == 2 && conv->messages[1]->text[0] == 'b');
+	CHECK(cgtp_conversation_last(conv)->role == CGTP_ROLE_ASSISTANT);
+	cgtp_conversation_clear(conv);
+	CHECK(conv->count == 0 && cgtp_conversation_last(conv) == NULL);
+	cgtp_conversation_free(conv);
+}
+
 int main(void)
 {
 	test_message_roundtrip();
@@ -450,6 +514,8 @@ int main(void)
 	test_queue();
 	test_provider_interface();
 	test_api_worker();
+	test_config_parse();
+	test_conversation();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
 		return 1;

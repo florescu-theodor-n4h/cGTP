@@ -34,10 +34,28 @@ api_lib = shared_library('cgtp_api', 'api.c',
 
 api_dep = declare_dependency(link_with: api_lib, include_directories: inc)
 
+config_lib = shared_library('cgtp_config', 'config.c',
+  include_directories: inc,
+  dependencies: [module_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+config_dep = declare_dependency(link_with: config_lib, include_directories: inc)
+
+conversation_lib = shared_library('cgtp_conversation', 'conversation.c',
+  include_directories: inc,
+  dependencies: [message_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+conversation_dep = declare_dependency(link_with: conversation_lib, include_directories: inc)
+
 app_mod = shared_library('cgtp_app', 'app.c',
   name_prefix: '',
   include_directories: inc,
-  dependencies: [module_dep],
+  dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

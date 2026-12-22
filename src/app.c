@@ -1,58 +1,562 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
  * Copyright (C) 2026 cGTP contributors
+ *
+ * Application controller. Everything runs on the UI thread except the
+ * provider request, which the API worker executes in the background.
  */
 #include "app.h"
 
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 #include <time.h>
 
+#include "api.h"
 #include "build_config.h"
+#include "config.h"
+#include "conversation.h"
+#include "provider.h"
 #include "tui.h"
+
+#define POLL_IDLE_MS 100
+#define POLL_BUSY_MS 30
+#define SHUTDOWN_WAIT_MS 5000
+
+struct app {
+	cgtp_loader *loader;
+	cgtp_config cfg;
+
+	const cgtp_tui_iface *ui;
+	cgtp_tui *tui;
+
+	cgtp_module *provider_module;
+	const cgtp_provider_iface *provider_iface;
+	cgtp_provider *provider;
+	cgtp_api *api;
+
+	cgtp_conversation *conv;
+	cgtp_message *pending; /* assistant reply being streamed */
+	int awaiting;          /* a request is in flight until its terminal event */
+	unsigned generation;
+	int quit;
+};
+
+static void usage(FILE *out)
+{
+	fputs("Usage: cgtp [--config FILE] [--help] [--version]\n"
+	      "\n"
+	      "A minimal terminal chat client for the Claude API.\n"
+	      "\n"
+	      "  --config FILE   read settings from FILE (default: $CGTP_CONFIG or ~/.cgtp.conf)\n"
+	      "  --help          show this help\n"
+	      "  --version       show the version\n"
+	      "\n"
+	      "The API key is read from the ANTHROPIC_API_KEY environment variable.\n",
+	      out);
+}
+
+/* ------------------------------------------------------------------ */
+/* UI helpers                                                         */
+/* ------------------------------------------------------------------ */
+
+static void notice(struct app *app, const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	app->ui->set_notice(app->tui, buf);
+}
+
+static void update_status(struct app *app, const char *extra)
+{
+	char buf[512];
+	const char *model = app->conv && app->conv->model && *app->conv->model ? app->conv->model : app->cfg.model;
+
+	if (extra && *extra)
+		snprintf(buf, sizeof buf, "%s  |  %s  |  %s", model, app->conv->title, extra);
+	else
+		snprintf(buf, sizeof buf, "%s  |  %s", model, app->conv->title);
+	app->ui->set_status(app->tui, buf);
+}
+
+static void info(struct app *app, const char *text)
+{
+	app->ui->add_message(app->tui, CGTP_UI_INFO, text, strlen(text), time(NULL));
+}
+
+static void show_conversation(struct app *app)
+{
+	size_t i;
+
+	app->ui->clear_messages(app->tui);
+	app->ui->set_notice(app->tui, NULL);
+	for (i = 0; i < app->conv->count; i++) {
+		const cgtp_message *m = app->conv->messages[i];
+
+		app->ui->add_message(app->tui, m->role == CGTP_ROLE_USER ? CGTP_UI_USER : CGTP_UI_ASSISTANT,
+		                     m->text, m->len, m->timestamp);
+	}
+	update_status(app, NULL);
+}
+
+static cgtp_err refresh_list(struct app *app)
+{
+	(void)app;
+	return CGTP_OK;
+}
+
+static cgtp_err persist(struct app *app)
+{
+	(void)app;
+	return CGTP_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Requests                                                           */
+/* ------------------------------------------------------------------ */
+
+static void start_request(struct app *app)
+{
+	cgtp_chat_message *msgs;
+	size_t i;
+	cgtp_err err;
+
+	msgs = calloc(app->conv->count, sizeof *msgs);
+	if (!msgs) {
+		notice(app, "Error: out of memory");
+		return;
+	}
+	for (i = 0; i < app->conv->count; i++) {
+		msgs[i].role = cgtp_role_name(app->conv->messages[i]->role);
+		msgs[i].text = app->conv->messages[i]->text;
+		msgs[i].len = app->conv->messages[i]->len;
+	}
+	err = cgtp_api_submit(app->api, msgs, app->conv->count, NULL, &app->generation);
+	free(msgs);
+	if (err != CGTP_OK) {
+		notice(app, "Error: could not start the request: %s", cgtp_strerror(err));
+		return;
+	}
+	app->awaiting = 1;
+	app->ui->set_notice(app->tui, NULL);
+	app->ui->set_busy(app->tui, 1);
+	update_status(app, "generating");
+}
+
+static cgtp_err add_user_message(struct app *app, const char *text, size_t len)
+{
+	cgtp_message *msg = cgtp_message_new(CGTP_ROLE_USER, text, len, time(NULL));
+	cgtp_err err;
+
+	if (!msg)
+		return CGTP_ERR_NOMEM;
+	err = cgtp_conversation_add(app->conv, msg);
+	if (err != CGTP_OK) {
+		cgtp_message_free(msg);
+		return err;
+	}
+	cgtp_conversation_auto_title(app->conv, text, len);
+	app->ui->add_message(app->tui, CGTP_UI_USER, text, len, msg->timestamp);
+	return CGTP_OK;
+}
+
+static void finish_pending(struct app *app)
+{
+	cgtp_message *msg = app->pending;
+
+	app->pending = NULL;
+	if (!msg)
+		return;
+	if (msg->len == 0) {
+		cgtp_message_free(msg);
+		return;
+	}
+	if (cgtp_conversation_add(app->conv, msg) != CGTP_OK) {
+		cgtp_message_free(msg);
+		notice(app, "Error: out of memory while keeping the reply");
+	}
+}
+
+static void on_api_text(struct app *app, const cgtp_api_event *ev)
+{
+	if (!app->pending) {
+		app->pending = cgtp_message_new(CGTP_ROLE_ASSISTANT, ev->text, ev->len, time(NULL));
+		if (!app->pending) {
+			notice(app, "Error: out of memory");
+			return;
+		}
+		app->ui->set_notice(app->tui, NULL);
+		app->ui->add_message(app->tui, CGTP_UI_ASSISTANT, ev->text, ev->len, app->pending->timestamp);
+	} else {
+		if (cgtp_message_append(app->pending, ev->text, ev->len) != CGTP_OK) {
+			notice(app, "Error: out of memory");
+			return;
+		}
+		app->ui->append_to_last(app->tui, ev->text, ev->len);
+	}
+}
+
+static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
+{
+	const cgtp_provider_result *res = &ev->result;
+	char extra[96] = "";
+
+	app->awaiting = 0;
+	app->ui->set_busy(app->tui, 0);
+	finish_pending(app);
+	if (persist(app) != CGTP_OK)
+		notice(app, "Warning: the conversation could not be saved");
+	refresh_list(app);
+
+	if (ev->type == CGTP_API_EV_DONE) {
+		if (res->output_tokens > 0)
+			snprintf(extra, sizeof extra, "%ld in / %ld out tokens", res->input_tokens, res->output_tokens);
+		if (strcmp(res->stop_reason, "max_tokens") == 0)
+			notice(app, "The reply was cut off because max_tokens (%d) was reached. "
+			            "Raise max_tokens in the configuration to allow longer replies.",
+			       app->cfg.max_tokens);
+		else if (strcmp(res->stop_reason, "refusal") == 0)
+			notice(app, "The model declined to answer this request.");
+		else
+			app->ui->set_notice(app->tui, NULL);
+		update_status(app, extra);
+	} else if (res->code == CGTP_ERR_CANCELLED) {
+		app->ui->set_notice(app->tui, NULL);
+		update_status(app, "stopped");
+	} else {
+		const char *why = res->message[0] ? res->message : cgtp_strerror(res->code);
+
+		if (res->code == CGTP_ERR_AUTH)
+			notice(app, "Error: %s\nCheck the ANTHROPIC_API_KEY environment variable and restart cgtp.", why);
+		else
+			notice(app, "Error: %s\nUse /retry to send the last message again.", why);
+		update_status(app, "error");
+	}
+}
+
+static void drain_api(struct app *app)
+{
+	cgtp_api_event *ev;
+
+	while ((ev = cgtp_api_poll(app->api)) != NULL) {
+		if (ev->generation == app->generation) {
+			switch (ev->type) {
+			case CGTP_API_EV_TEXT:
+				on_api_text(app, ev);
+				break;
+			case CGTP_API_EV_NOTICE:
+				notice(app, "%s", ev->text ? ev->text : "");
+				break;
+			case CGTP_API_EV_DONE:
+			case CGTP_API_EV_ERROR:
+				on_api_terminal(app, ev);
+				break;
+			}
+		}
+		cgtp_api_event_free(ev);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Conversations and commands                                         */
+/* ------------------------------------------------------------------ */
+
+static cgtp_err new_conversation(struct app *app)
+{
+	cgtp_conversation *conv;
+
+	if (app->conv && app->conv->count == 0) {
+		show_conversation(app);
+		return CGTP_OK;
+	}
+	conv = cgtp_conversation_new(app->cfg.model);
+	if (!conv)
+		return CGTP_ERR_NOMEM;
+	cgtp_conversation_free(app->conv);
+	app->conv = conv;
+	show_conversation(app);
+	refresh_list(app);
+	return CGTP_OK;
+}
+
+static void cmd_help(struct app *app)
+{
+	info(app,
+	     "**Commands**\n\n"
+	     "- `/new` start a new conversation\n"
+	     "- `/clear` remove all messages of this conversation\n"
+	     "- `/retry` send the last message again after an error\n"
+	     "- `/model [name]` show or change the model\n"
+	     "- `/quit` leave\n\n"
+	     "**Keys**\n\n"
+	     "- `Enter` send, `Alt+Enter` or `Ctrl+J` new line\n"
+	     "- `Esc` stop generating, or switch to normal mode (`j` `k` `g` `G` scroll, `y` copy code, `i` back)\n"
+	     "- `Ctrl+N` new conversation, `Ctrl+L` redraw, `PgUp`/`PgDn` scroll\n"
+	     "- `Ctrl+Y` copy the last code block, `Ctrl+C` stop or quit");
+}
+
+static void handle_command(struct app *app, const char *line)
+{
+	const char *arg = line;
+	size_t cmd_len;
+	char cmd[32];
+
+	while (*arg && *arg != ' ' && *arg != '\t')
+		arg++;
+	cmd_len = (size_t)(arg - line);
+	while (*arg == ' ' || *arg == '\t')
+		arg++;
+	if (cmd_len == 0 || cmd_len >= sizeof cmd) {
+		notice(app, "Unknown command. Type /help for the list of commands.");
+		return;
+	}
+	memcpy(cmd, line, cmd_len);
+	cmd[cmd_len] = '\0';
+
+	if (strcmp(cmd, "/help") == 0) {
+		cmd_help(app);
+	} else if (strcmp(cmd, "/new") == 0) {
+		if (new_conversation(app) != CGTP_OK)
+			notice(app, "Error: could not create a conversation");
+	} else if (strcmp(cmd, "/clear") == 0) {
+		cgtp_conversation_clear(app->conv);
+		persist(app);
+		show_conversation(app);
+		refresh_list(app);
+	} else if (strcmp(cmd, "/model") == 0) {
+		if (!*arg) {
+			notice(app, "Current model: %s", app->cfg.model);
+		} else if (app->provider_iface->set_model(app->provider, arg) == CGTP_OK) {
+			char *copy = malloc(strlen(arg) + 1);
+
+			if (copy) {
+				strcpy(copy, arg);
+				free(app->cfg.model);
+				app->cfg.model = copy;
+				cgtp_conversation_set_model(app->conv, arg);
+			}
+			update_status(app, NULL);
+			app->ui->set_notice(app->tui, NULL);
+		} else {
+			notice(app, "Error: invalid model name");
+		}
+	} else if (strcmp(cmd, "/retry") == 0) {
+		cgtp_message *last = cgtp_conversation_last(app->conv);
+
+		if (!last || last->role != CGTP_ROLE_USER)
+			notice(app, "Nothing to retry: the last message is not yours.");
+		else
+			start_request(app);
+	} else if (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0) {
+		app->quit = 1;
+	} else {
+		notice(app, "Unknown command '%s'. Type /help for the list of commands.", cmd);
+	}
+}
+
+static void handle_submit(struct app *app, const char *text)
+{
+	cgtp_err err;
+
+	if (text[0] == '/' && text[1] != '\0' && text[1] != ' ') {
+		if (app->awaiting)
+			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+		else
+			handle_command(app, text);
+		return;
+	}
+	if (app->awaiting) {
+		notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+		return;
+	}
+	err = add_user_message(app, text, strlen(text));
+	if (err != CGTP_OK) {
+		notice(app, "Error: could not add the message: %s", cgtp_strerror(err));
+		return;
+	}
+	if (persist(app) != CGTP_OK)
+		notice(app, "Warning: the conversation could not be saved");
+	refresh_list(app);
+	start_request(app);
+}
+
+static void handle_event(struct app *app, const cgtp_ui_event *ev)
+{
+	switch (ev->type) {
+	case CGTP_UI_EV_SUBMIT:
+		handle_submit(app, ev->text);
+		break;
+	case CGTP_UI_EV_CANCEL:
+		if (app->awaiting)
+			cgtp_api_cancel(app->api);
+		break;
+	case CGTP_UI_EV_QUIT:
+		app->quit = 1;
+		break;
+	case CGTP_UI_EV_NEW:
+		if (app->awaiting)
+			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+		else if (new_conversation(app) != CGTP_OK)
+			notice(app, "Error: could not create a conversation");
+		break;
+	case CGTP_UI_EV_SWITCH:
+	case CGTP_UI_EV_DELETE:
+	case CGTP_UI_EV_NONE:
+		break;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Startup and shutdown                                               */
+/* ------------------------------------------------------------------ */
+
+static void wait_for_request(struct app *app)
+{
+	struct timespec tick = { 0, 20000000L };
+	int waited = 0;
+
+	if (!app->awaiting)
+		return;
+	cgtp_api_cancel(app->api);
+	while (app->awaiting && waited < SHUTDOWN_WAIT_MS) {
+		drain_api(app);
+		thrd_sleep(&tick, NULL);
+		waited += 20;
+	}
+}
+
+static int open_provider(struct app *app)
+{
+	cgtp_provider_config pc;
+	char name[64];
+	cgtp_err err;
+
+	snprintf(name, sizeof name, "provider_%s", app->cfg.provider);
+	err = cgtp_loader_open(app->loader, name, CGTP_MODULE_PROVIDER, CGTP_PROVIDER_IFACE_VERSION,
+	                       &app->provider_module);
+	if (err != CGTP_OK) {
+		fprintf(stderr, "cgtp: cannot load provider '%s': %s\n  search path: %s\n", app->cfg.provider,
+		        cgtp_loader_last_error(app->loader), cgtp_loader_search_path(app->loader));
+		return -1;
+	}
+	app->provider_iface = cgtp_module_iface(app->provider_module);
+	pc.api_key = app->cfg.api_key;
+	pc.model = app->cfg.model;
+	pc.max_tokens = app->cfg.max_tokens;
+	pc.system_prompt = app->cfg.system_prompt;
+	pc.base_url = app->cfg.base_url;
+	pc.streaming = app->cfg.streaming;
+	err = app->provider_iface->create(&pc, &app->provider);
+	if (err != CGTP_OK) {
+		fprintf(stderr, "cgtp: cannot initialise provider: %s\n",
+		        err == CGTP_ERR_AUTH ? "the API key contains invalid characters" : cgtp_strerror(err));
+		return -1;
+	}
+	err = cgtp_api_new(app->provider_iface, app->provider, &app->api);
+	if (err != CGTP_OK) {
+		fprintf(stderr, "cgtp: cannot start the request worker: %s\n", cgtp_strerror(err));
+		return -1;
+	}
+	return 0;
+}
 
 static int app_run(cgtp_loader *loader, int argc, char **argv)
 {
-	cgtp_module *tui_mod = NULL;
-	const cgtp_tui_iface *ui;
-	cgtp_tui *tui = NULL;
-	cgtp_tui_options options = { "dark", 1 };
+	struct app app;
+	cgtp_module *tui_module = NULL;
+	cgtp_tui_options options;
 	cgtp_ui_event ev;
+	const char *config_path = NULL;
+	char errbuf[512];
 	cgtp_err err;
-	int running = 1;
+	int rc = 1;
+	int i;
 
-	(void)argc;
-	(void)argv;
+	memset(&app, 0, sizeof app);
+	app.loader = loader;
 
-	err = cgtp_loader_open(loader, "tui", CGTP_MODULE_TUI, CGTP_TUI_IFACE_VERSION, &tui_mod);
-	if (err != CGTP_OK) {
-		fprintf(stderr, "cgtp: %s\n", cgtp_loader_last_error(loader));
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+			usage(stdout);
+			return 0;
+		}
+		if (strcmp(argv[i], "--version") == 0) {
+			printf("cgtp %s\n", CGTP_VERSION);
+			return 0;
+		}
+		if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+			config_path = argv[++i];
+			continue;
+		}
+		fprintf(stderr, "cgtp: unknown argument '%s'\n\n", argv[i]);
+		usage(stderr);
+		return 2;
+	}
+
+	if (cgtp_config_defaults(&app.cfg) != CGTP_OK) {
+		fprintf(stderr, "cgtp: out of memory\n");
 		return 1;
 	}
-	ui = cgtp_module_iface(tui_mod);
-	err = ui->open(&options, &tui);
+	errbuf[0] = '\0';
+	err = cgtp_config_load(&app.cfg, config_path, errbuf, sizeof errbuf);
+	if (err == CGTP_OK)
+		err = cgtp_config_apply_env(&app.cfg, errbuf, sizeof errbuf);
+	if (err != CGTP_OK) {
+		fprintf(stderr, "cgtp: configuration error: %s\n", errbuf[0] ? errbuf : cgtp_strerror(err));
+		goto out;
+	}
+
+	if (open_provider(&app) != 0)
+		goto out;
+
+	err = cgtp_loader_open(loader, "tui", CGTP_MODULE_TUI, CGTP_TUI_IFACE_VERSION, &tui_module);
+	if (err != CGTP_OK) {
+		fprintf(stderr, "cgtp: cannot load the terminal UI: %s\n", cgtp_loader_last_error(loader));
+		goto out;
+	}
+	app.ui = cgtp_module_iface(tui_module);
+	options.theme = app.cfg.theme;
+	options.show_sidebar = app.cfg.sidebar;
+	err = app.ui->open(&options, &app.tui);
 	if (err != CGTP_OK) {
 		fprintf(stderr, "cgtp: cannot start the terminal UI: %s\n", cgtp_strerror(err));
-		return 1;
+		goto out;
 	}
-	ui->set_status(tui, "cgtp " CGTP_VERSION);
 
-	while (running) {
-		if (!ui->poll(tui, 50, &ev))
-			continue;
-		switch (ev.type) {
-		case CGTP_UI_EV_SUBMIT:
-			ui->add_message(tui, CGTP_UI_USER, ev.text, strlen(ev.text), time(NULL));
-			ui->add_message(tui, CGTP_UI_ASSISTANT, ev.text, strlen(ev.text), time(NULL));
-			break;
-		case CGTP_UI_EV_QUIT:
-			running = 0;
-			break;
-		default:
-			break;
-		}
+	app.conv = cgtp_conversation_new(app.cfg.model);
+	if (!app.conv) {
+		app.ui->close(app.tui);
+		app.tui = NULL;
+		fprintf(stderr, "cgtp: out of memory\n");
+		goto out;
 	}
-	ui->close(tui);
-	return 0;
+	show_conversation(&app);
+	if (!app.cfg.api_key)
+		notice(&app, "No API key found. Set the ANTHROPIC_API_KEY environment variable, then restart.");
+
+	while (!app.quit) {
+		drain_api(&app);
+		if (app.ui->poll(app.tui, app.awaiting ? POLL_BUSY_MS : POLL_IDLE_MS, &ev))
+			handle_event(&app, &ev);
+	}
+	wait_for_request(&app);
+	rc = 0;
+
+out:
+	if (app.tui)
+		app.ui->close(app.tui);
+	cgtp_api_free(app.api);
+	if (app.provider)
+		app.provider_iface->destroy(app.provider);
+	cgtp_message_free(app.pending);
+	cgtp_conversation_free(app.conv);
+	cgtp_config_free(&app.cfg);
+	return rc;
 }
 
 static const cgtp_app_iface app_iface = { app_run };

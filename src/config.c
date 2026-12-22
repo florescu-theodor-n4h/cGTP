@@ -1,0 +1,415 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026 cGTP contributors
+ */
+#include "config.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *dup_range(const char *s, size_t n)
+{
+	char *d = malloc(n + 1);
+
+	if (d) {
+		memcpy(d, s, n);
+		d[n] = '\0';
+	}
+	return d;
+}
+
+static cgtp_err set_string(char **field, const char *s, size_t n)
+{
+	char *copy = dup_range(s, n);
+
+	if (!copy)
+		return CGTP_ERR_NOMEM;
+	free(*field);
+	*field = copy;
+	return CGTP_OK;
+}
+
+static void fail(char *errbuf, size_t cap, const char *fmt, const char *a, int line)
+{
+	if (!errbuf || cap == 0)
+		return;
+	if (line > 0)
+		snprintf(errbuf, cap, "line %d: ", line);
+	else
+		errbuf[0] = '\0';
+	{
+		size_t used = strlen(errbuf);
+
+		snprintf(errbuf + used, cap - used, fmt, a ? a : "");
+	}
+}
+
+cgtp_err cgtp_config_defaults(cgtp_config *cfg)
+{
+	memset(cfg, 0, sizeof *cfg);
+	cfg->max_tokens = CGTP_DEFAULT_MAX_TOKENS;
+	cfg->streaming = 1;
+	cfg->sidebar = 0;
+	if (set_string(&cfg->provider, "anthropic", 9) != CGTP_OK ||
+	    set_string(&cfg->model, CGTP_DEFAULT_MODEL, strlen(CGTP_DEFAULT_MODEL)) != CGTP_OK ||
+	    set_string(&cfg->theme, "dark", 4) != CGTP_OK) {
+		cgtp_config_free(cfg);
+		return CGTP_ERR_NOMEM;
+	}
+	return CGTP_OK;
+}
+
+void cgtp_config_free(cgtp_config *cfg)
+{
+	if (cfg->api_key) {
+		memset(cfg->api_key, 0, strlen(cfg->api_key));
+		free(cfg->api_key);
+	}
+	free(cfg->provider);
+	free(cfg->model);
+	free(cfg->theme);
+	free(cfg->base_url);
+	free(cfg->system_prompt);
+	free(cfg->database);
+	memset(cfg, 0, sizeof *cfg);
+}
+
+static int parse_bool(const char *v, size_t n, int *out)
+{
+	static const char *const yes[] = { "true", "yes", "on", "1" };
+	static const char *const no[] = { "false", "no", "off", "0" };
+	size_t i;
+
+	for (i = 0; i < 4; i++) {
+		if (strlen(yes[i]) == n && strncmp(v, yes[i], n) == 0) {
+			*out = 1;
+			return 0;
+		}
+		if (strlen(no[i]) == n && strncmp(v, no[i], n) == 0) {
+			*out = 0;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static int parse_tokens(const char *v, size_t n, int *out)
+{
+	char tmp[16];
+	char *end;
+	long value;
+
+	if (n == 0 || n >= sizeof tmp)
+		return -1;
+	memcpy(tmp, v, n);
+	tmp[n] = '\0';
+	errno = 0;
+	value = strtol(tmp, &end, 10);
+	if (errno != 0 || *end != '\0' || value < 1 || value > CGTP_MAX_TOKENS_LIMIT)
+		return -1;
+	*out = (int)value;
+	return 0;
+}
+
+static int valid_name(const char *v, size_t n)
+{
+	size_t i;
+
+	if (n == 0 || n > 32)
+		return 0;
+	for (i = 0; i < n; i++) {
+		if (!isalnum((unsigned char)v[i]) && v[i] != '_')
+			return 0;
+	}
+	return 1;
+}
+
+static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const char *val, size_t vlen,
+                          int line, char *errbuf, size_t errcap)
+{
+	int b;
+	int n;
+
+#define IS(name) (klen == strlen(name) && strncmp(key, name, klen) == 0)
+	if (IS("provider")) {
+		if (!valid_name(val, vlen)) {
+			fail(errbuf, errcap, "invalid provider name", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->provider, val, vlen);
+	}
+	if (IS("model")) {
+		if (vlen == 0) {
+			fail(errbuf, errcap, "model must not be empty", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->model, val, vlen);
+	}
+	if (IS("max_tokens")) {
+		if (parse_tokens(val, vlen, &n) != 0) {
+			fail(errbuf, errcap, "max_tokens must be an integer between 1 and 200000", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		cfg->max_tokens = n;
+		return CGTP_OK;
+	}
+	if (IS("theme")) {
+		if (!((vlen == 4 && strncmp(val, "dark", 4) == 0) || (vlen == 5 && strncmp(val, "light", 5) == 0))) {
+			fail(errbuf, errcap, "theme must be 'dark' or 'light'", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->theme, val, vlen);
+	}
+	if (IS("streaming") || IS("sidebar")) {
+		if (parse_bool(val, vlen, &b) != 0) {
+			fail(errbuf, errcap, "expected true or false", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		if (IS("streaming"))
+			cfg->streaming = b;
+		else
+			cfg->sidebar = b;
+		return CGTP_OK;
+	}
+	if (IS("api_key"))
+		return set_string(&cfg->api_key, val, vlen);
+	if (IS("base_url"))
+		return set_string(&cfg->base_url, val, vlen);
+	if (IS("system_prompt"))
+		return set_string(&cfg->system_prompt, val, vlen);
+	if (IS("database"))
+		return set_string(&cfg->database, val, vlen);
+#undef IS
+
+	{
+		char name[64];
+
+		snprintf(name, sizeof name, "%.*s", (int)(klen < 40 ? klen : 40), key);
+		fail(errbuf, errcap, "unknown setting '%s'", name, line);
+	}
+	return CGTP_ERR_PARSE;
+}
+
+/* Expands \n, \t, \\ and \" inside a quoted value. */
+static char *unescape(const char *s, size_t n, size_t *out_len)
+{
+	char *out = malloc(n + 1);
+	size_t o = 0;
+	size_t i;
+
+	if (!out)
+		return NULL;
+	for (i = 0; i < n; i++) {
+		if (s[i] == '\\' && i + 1 < n) {
+			i++;
+			out[o++] = s[i] == 'n' ? '\n' : s[i] == 't' ? '\t' : s[i];
+		} else {
+			out[o++] = s[i];
+		}
+	}
+	out[o] = '\0';
+	*out_len = o;
+	return out;
+}
+
+cgtp_err cgtp_config_parse(cgtp_config *cfg, const char *text, size_t len, char *errbuf, size_t errcap)
+{
+	size_t pos = 0;
+	int line_no = 0;
+
+	if (errbuf && errcap)
+		errbuf[0] = '\0';
+	while (pos < len) {
+		size_t end = pos;
+		const char *line;
+		size_t n;
+		const char *eq;
+		const char *key;
+		size_t klen;
+		const char *val;
+		size_t vlen;
+		cgtp_err err;
+
+		while (end < len && text[end] != '\n')
+			end++;
+		line = text + pos;
+		n = end - pos;
+		pos = end + 1;
+		line_no++;
+
+		while (n > 0 && isspace((unsigned char)*line)) {
+			line++;
+			n--;
+		}
+		while (n > 0 && isspace((unsigned char)line[n - 1]))
+			n--;
+		if (n == 0 || line[0] == '#' || line[0] == ';' || line[0] == '[')
+			continue;
+		eq = memchr(line, '=', n);
+		if (!eq) {
+			fail(errbuf, errcap, "expected key=value", NULL, line_no);
+			return CGTP_ERR_PARSE;
+		}
+		key = line;
+		klen = (size_t)(eq - line);
+		while (klen > 0 && isspace((unsigned char)key[klen - 1]))
+			klen--;
+		val = eq + 1;
+		vlen = n - (size_t)(val - line);
+		while (vlen > 0 && isspace((unsigned char)*val)) {
+			val++;
+			vlen--;
+		}
+		if (klen == 0) {
+			fail(errbuf, errcap, "missing setting name", NULL, line_no);
+			return CGTP_ERR_PARSE;
+		}
+		if (vlen >= 2 && val[0] == '"' && val[vlen - 1] == '"') {
+			size_t ulen;
+			char *plain = unescape(val + 1, vlen - 2, &ulen);
+
+			if (!plain)
+				return CGTP_ERR_NOMEM;
+			err = apply_key(cfg, key, klen, plain, ulen, line_no, errbuf, errcap);
+			free(plain);
+		} else {
+			err = apply_key(cfg, key, klen, val, vlen, line_no, errbuf, errcap);
+		}
+		if (err != CGTP_OK)
+			return err;
+	}
+	return CGTP_OK;
+}
+
+static const char *home_dir(void)
+{
+	const char *home = getenv("HOME");
+
+	if (!home || !*home)
+		home = getenv("USERPROFILE");
+	return home && *home ? home : NULL;
+}
+
+cgtp_err cgtp_config_default_path(char *out, size_t cap)
+{
+	const char *env = getenv("CGTP_CONFIG");
+	const char *home;
+	int n;
+
+	if (env && *env)
+		n = snprintf(out, cap, "%s", env);
+	else if ((home = home_dir()) != NULL)
+		n = snprintf(out, cap, "%s/.cgtp.conf", home);
+	else
+		n = snprintf(out, cap, "cgtp.conf");
+	return n >= 0 && (size_t)n < cap ? CGTP_OK : CGTP_ERR_INVALID;
+}
+
+cgtp_err cgtp_config_database_path(const cgtp_config *cfg, char *out, size_t cap)
+{
+	const char *home;
+	int n;
+
+	if (cfg->database && *cfg->database)
+		n = snprintf(out, cap, "%s", cfg->database);
+	else if ((home = home_dir()) != NULL)
+		n = snprintf(out, cap, "%s/.cgtp.db", home);
+	else
+		n = snprintf(out, cap, "cgtp.db");
+	return n >= 0 && (size_t)n < cap ? CGTP_OK : CGTP_ERR_INVALID;
+}
+
+cgtp_err cgtp_config_load(cgtp_config *cfg, const char *path, char *errbuf, size_t errcap)
+{
+	char fallback[1024];
+	FILE *fp;
+	char *data = NULL;
+	size_t len = 0;
+	size_t cap = 0;
+	cgtp_err err;
+	int explicit_path = path != NULL;
+
+	if (!path) {
+		if (cgtp_config_default_path(fallback, sizeof fallback) != CGTP_OK)
+			return CGTP_ERR_INVALID;
+		path = fallback;
+		explicit_path = getenv("CGTP_CONFIG") != NULL && *getenv("CGTP_CONFIG");
+	}
+	fp = fopen(path, "rb");
+	if (!fp) {
+		if (!explicit_path)
+			return CGTP_OK;
+		fail(errbuf, errcap, "cannot open config file '%s'", path, 0);
+		return CGTP_ERR_IO;
+	}
+	for (;;) {
+		char chunk[4096];
+		size_t got = fread(chunk, 1, sizeof chunk, fp);
+
+		if (got == 0)
+			break;
+		if (len + got + 1 > cap) {
+			char *nd;
+
+			cap = (len + got + 1) * 2;
+			nd = realloc(data, cap);
+			if (!nd) {
+				free(data);
+				fclose(fp);
+				return CGTP_ERR_NOMEM;
+			}
+			data = nd;
+		}
+		memcpy(data + len, chunk, got);
+		len += got;
+	}
+	if (ferror(fp)) {
+		free(data);
+		fclose(fp);
+		fail(errbuf, errcap, "error reading config file '%s'", path, 0);
+		return CGTP_ERR_IO;
+	}
+	fclose(fp);
+	err = cgtp_config_parse(cfg, data ? data : "", len, errbuf, errcap);
+	free(data);
+	return err;
+}
+
+cgtp_err cgtp_config_apply_env(cgtp_config *cfg, char *errbuf, size_t errcap)
+{
+	const char *v;
+	char line[2048];
+	static const struct {
+		const char *env;
+		const char *key;
+	} map[] = {
+		{ "CGTP_PROVIDER", "provider" },
+		{ "CGTP_MODEL", "model" },
+		{ "CGTP_MAX_TOKENS", "max_tokens" },
+		{ "CGTP_THEME", "theme" },
+		{ "CGTP_STREAMING", "streaming" },
+		{ "CGTP_DB", "database" },
+		{ "ANTHROPIC_BASE_URL", "base_url" },
+		{ "ANTHROPIC_API_KEY", "api_key" }
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof map / sizeof map[0]; i++) {
+		cgtp_err err;
+
+		v = getenv(map[i].env);
+		if (!v || !*v)
+			continue;
+		err = apply_key(cfg, map[i].key, strlen(map[i].key), v, strlen(v), 0, errbuf, errcap);
+		if (err != CGTP_OK) {
+			if (errbuf && errcap) {
+				snprintf(line, sizeof line, "environment variable %s: %s", map[i].env, errbuf);
+				snprintf(errbuf, errcap, "%s", line);
+			}
+			return err;
+		}
+	}
+	return CGTP_OK;
+}

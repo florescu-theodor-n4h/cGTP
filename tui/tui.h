@@ -24,7 +24,8 @@ extern "C" {
 
 typedef enum cgtp_ui_role {
 	CGTP_UI_USER = 0,
-	CGTP_UI_ASSISTANT = 1
+	CGTP_UI_ASSISTANT = 1,
+	CGTP_UI_INFO = 2 /* local, never sent to the model */
 } cgtp_ui_role;
 
 typedef enum cgtp_ui_event_type {
