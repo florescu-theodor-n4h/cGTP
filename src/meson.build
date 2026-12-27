@@ -25,6 +25,16 @@ stream_lib = shared_library('cgtp_stream', 'stream.c',
 
 stream_dep = declare_dependency(link_with: stream_lib, include_directories: inc)
 
+process_lib = shared_library('cgtp_process', 'process.c',
+  c_args: ['-D_POSIX_C_SOURCE=200809L'],
+  include_directories: inc,
+  dependencies: [message_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+process_dep = declare_dependency(link_with: process_lib, include_directories: inc)
+
 api_lib = shared_library('cgtp_api', 'api.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, stream_dep],

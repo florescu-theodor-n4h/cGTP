@@ -1,0 +1,75 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026 cGTP contributors
+ *
+ * Child processes through posix_spawn(). This is the only module that uses
+ * POSIX; everything that needs an external program goes through it.
+ *
+ * Programs are started without a shell, with an environment restricted to
+ * the variables named by the caller, and in their own process group so a
+ * timeout or cancellation also removes their descendants. The child's
+ * standard input and output are one socket, so a dead child never raises
+ * SIGPIPE in the application.
+ */
+#ifndef CGTP_PROCESS_H
+#define CGTP_PROCESS_H
+
+#include <stddef.h>
+
+#include "common.h"
+#include "json.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct cgtp_spawn_options {
+	const char *const *argv;     /* NULL terminated, argv[0] is the program */
+	int search_path;             /* non-zero: look argv[0] up in PATH */
+	const char *const *env_keep; /* NULL terminated names copied from us */
+	const char *const *env_set;  /* NULL terminated "NAME=value", may be NULL */
+	int merge_stderr;            /* capture stderr together with stdout */
+	int discard_output;          /* send stdout and stderr to /dev/null */
+} cgtp_spawn_options;
+
+typedef int (*cgtp_cancel_fn)(void *userdata);
+
+typedef struct cgtp_proc cgtp_proc;
+
+CGTP_API cgtp_err cgtp_proc_spawn(const cgtp_spawn_options *options, cgtp_proc **out);
+
+/* Kills the process group if the child is still running, then reaps it. */
+CGTP_API void cgtp_proc_free(cgtp_proc *proc);
+
+/* Writes everything, giving up after `timeout_ms` or when cancelled. */
+CGTP_API cgtp_err cgtp_proc_write(cgtp_proc *proc, const char *data, size_t len, int timeout_ms,
+                                  cgtp_cancel_fn cancelled, void *userdata);
+
+/*
+ * Waits up to `timeout_ms` for output. `*got` is 0 when nothing arrived;
+ * `*eof` is set once the child closed its output.
+ */
+CGTP_API cgtp_err cgtp_proc_read(cgtp_proc *proc, char *buf, size_t cap, int timeout_ms,
+                                 size_t *got, int *eof);
+
+typedef struct cgtp_run_result {
+	int exit_status; /* exit code, or 128 + signal number */
+	int truncated;   /* output exceeded the limit and was cut */
+	int timed_out;
+} cgtp_run_result;
+
+/*
+ * Runs a program to completion: feeds `input` to stdin, collects at most
+ * `limit` bytes of output into `out` (may be NULL with discard_output).
+ * Returns CGTP_ERR_CANCELLED when cancelled; a timeout is reported in
+ * `result` with CGTP_OK.
+ */
+CGTP_API cgtp_err cgtp_proc_run(const cgtp_spawn_options *options, const char *input, size_t len,
+                                cgtp_buf *out, size_t limit, int timeout_ms,
+                                cgtp_cancel_fn cancelled, void *userdata,
+                                cgtp_run_result *result);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CGTP_PROCESS_H */
