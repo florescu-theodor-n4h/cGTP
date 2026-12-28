@@ -126,6 +126,7 @@ def main():
             assert "writes: a/" in state["approval"] and "TASK-TWO" in state["approval"]
             assert post(base, token, a="approve")["ok"]
             wait_for(base, token, shows("Fleet finished"))
+            wait_for(base, token, shows("+++ b/a/one.txt\n@@ -0,0 +1,1 @@\n+1\n"))
             with open(os.path.join(project, "a", "one.txt")) as fp:
                 assert fp.read() == "1\n"
             with open(os.path.join(project, "b.txt")) as fp:

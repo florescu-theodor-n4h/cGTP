@@ -76,7 +76,7 @@ sandbox_lib = shared_library('cgtp_sandbox', 'sandbox.c',
 
 sandbox_dep = declare_dependency(link_with: sandbox_lib, include_directories: inc)
 
-expand_lib = shared_library('cgtp_expand', 'expand.c', 'project.c',
+expand_lib = shared_library('cgtp_expand', 'expand.c', 'project.c', 'diff.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, sandbox_dep],
   install: true,

@@ -97,6 +97,10 @@ CGTP_API cgtp_err cgtp_render_markdown(cgtp_rendered *r, const char *src, size_t
 CGTP_API cgtp_err cgtp_render_plain(cgtp_rendered *r, const char *src, size_t len,
                                     int width, cgtp_style style);
 
+/* Like cgtp_render_plain() for a unified diff: added and removed lines are
+ * coloured. */
+CGTP_API cgtp_err cgtp_render_diff(cgtp_rendered *r, const char *src, size_t len, int width);
+
 #ifdef __cplusplus
 }
 #endif

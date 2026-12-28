@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "app_internal.h"
+#include "diff.h"
 #include "project.h"
 
 #define DEFAULT_AGENTS 4
@@ -34,6 +35,7 @@ struct worker {
 	cgtp_api *api;
 	unsigned generation;
 	cgtp_buf report;
+	cgtp_buf diffs; /* what this worker changed */
 	int done;
 	int failed;
 	int writes;
@@ -82,6 +84,23 @@ static cgtp_err worker_preview(void *self, const char *name, const char *input, 
 	return CGTP_OK;
 }
 
+/* Writes and remembers the change for the report. */
+static cgtp_err write_tracked(struct worker *w, const char *path, const char *content, size_t len,
+                              char *reason, size_t cap)
+{
+	char *before = NULL;
+	size_t before_len = 0;
+	char why[256];
+	cgtp_err err;
+
+	(void)cgtp_project_read(w->root, path, &before, &before_len, why, sizeof why);
+	err = cgtp_project_write(w->root, path, content, len, reason, cap);
+	if (err == CGTP_OK && w->diffs.len < REPORT_MAX)
+		(void)cgtp_diff_unified(path, before, before_len, content, len, &w->diffs);
+	free(before);
+	return err;
+}
+
 static cgtp_err worker_call(void *self, const char *name, const char *input,
                             cgtp_cancel_fn cancelled, void *cancel_data, cgtp_buf *out,
                             int *is_error)
@@ -120,7 +139,7 @@ static cgtp_err worker_call(void *self, const char *name, const char *input,
 		if (i == w->nscope)
 			err = cgtp_buf_append_str(out, "Refused: outside your assigned scope");
 		else if (!content ||
-		         cgtp_project_write(w->root, path, content, len, reason, sizeof reason) != CGTP_OK)
+		         write_tracked(w, path, content, len, reason, sizeof reason) != CGTP_OK)
 			err = cgtp_buf_append_str(out, reason);
 		else {
 			*is_error = 0;
@@ -146,6 +165,7 @@ static void release(struct app *app, struct fleet *f)
 			app->provider_iface->destroy(w->provider);
 		free(w->instructions);
 		cgtp_buf_free(&w->report);
+		cgtp_buf_free(&w->diffs);
 	}
 	cgtp_buf_free(&f->plan);
 	free(f);
@@ -461,6 +481,12 @@ static void report(struct app *app, struct fleet *f)
 		cgtp_buf_append_str(&b, line);
 		if (w->report.len)
 			cgtp_buf_append(&b, w->report.data, w->report.len);
+		if (w->diffs.len) {
+			/* Long enough that no line of the diff can close it. */
+			cgtp_buf_append_str(&b, "\n\n``````diff\n");
+			cgtp_buf_append(&b, w->diffs.data, w->diffs.len);
+			cgtp_buf_append_str(&b, "``````\n");
+		}
 	}
 	if (b.data)
 		app_info(app, b.data);

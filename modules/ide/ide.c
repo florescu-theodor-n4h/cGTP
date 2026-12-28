@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "depgraph.h"
+#include "diff.h"
 #include "module.h"
 #include "process.h"
 #include "project.h"
@@ -493,6 +494,31 @@ static const cgtp_tool_def *ide_prepare(void *self, cgtp_cancel_fn cancelled, vo
 	return defs;
 }
 
+/* A write is reviewed as a change to what is there now. */
+static cgtp_err preview_write(const struct ide *ide, const char *path, const char *content,
+                              size_t len, cgtp_buf *view)
+{
+	char *before = NULL;
+	size_t before_len = 0;
+	char why[256];
+	cgtp_err found = cgtp_project_read(ide->project, path, &before, &before_len, why, sizeof why);
+	cgtp_err err = cgtp_buf_append_str(view, found == CGTP_OK ? "Change the project file " :
+	                                         "Create the project file ");
+	size_t head;
+
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(view, path);
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(view, "\n\n");
+	head = view->len;
+	if (err == CGTP_OK)
+		err = cgtp_diff_unified(path, before, before_len, content, len, view);
+	if (err == CGTP_OK && view->len == head)
+		err = cgtp_buf_append_str(view, "(no change)");
+	free(before);
+	return err;
+}
+
 static cgtp_err ide_preview(void *self, const char *name, const char *input, char **text)
 {
 	struct ide *ide = self;
@@ -514,15 +540,8 @@ static cgtp_err ide_preview(void *self, const char *name, const char *input, cha
 			return CGTP_ERR_PARSE;
 		path = string_of(in, "path");
 		content = string_of(in, "content");
-		if (path && content && cgtp_project_name_ok(path)) {
-			err = cgtp_buf_append_str(&view, "Write the project file ");
-			if (err == CGTP_OK)
-				err = cgtp_buf_append_str(&view, path);
-			if (err == CGTP_OK)
-				err = cgtp_buf_append_str(&view, "\n\n");
-			if (err == CGTP_OK)
-				err = cgtp_buf_append_str(&view, content);
-		}
+		if (path && content && cgtp_project_name_ok(path))
+			err = preview_write(ide, path, content, strlen(content), &view);
 		cgtp_json_free(in);
 	} else {
 		/* A refused job needs no approval: call() explains the refusal. */

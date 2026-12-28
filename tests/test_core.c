@@ -14,6 +14,7 @@
 #include "api.h"
 #include "config.h"
 #include "conversation.h"
+#include "diff.h"
 #include "i18n.h"
 #include "match.h"
 #include "message.h"
@@ -642,6 +643,31 @@ static void test_match(void)
 	cgtp_match_free(m);
 }
 
+static void test_diff(void)
+{
+	static const char before[] = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n";
+	static const char after[] = "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm";
+	cgtp_buf out;
+
+	cgtp_buf_init(&out);
+	CHECK(cgtp_diff_unified("x", before, strlen(before), after, strlen(after), &out) ==
+	      CGTP_OK);
+	/* Exactly what diff -u prints: two hunks, three lines of context. */
+	CHECK(out.data && strcmp(out.data,
+	      "--- a/x\n+++ b/x\n"
+	      "@@ -1,5 +1,5 @@\n a\n-b\n+B\n c\n d\n e\n"
+	      "@@ -10,3 +10,4 @@\n j\n k\n l\n+m\n\\ No newline at end of file\n") == 0);
+	cgtp_buf_reset(&out);
+	CHECK(cgtp_diff_unified("n", NULL, 0, "1\n2\n", 4, &out) == CGTP_OK);
+	CHECK(strcmp(out.data, "--- /dev/null\n+++ b/n\n@@ -0,0 +1,2 @@\n+1\n+2\n") == 0);
+	cgtp_buf_reset(&out);
+	CHECK(cgtp_diff_unified("e", "1\n2\n", 4, "", 0, &out) == CGTP_OK);
+	CHECK(strcmp(out.data, "--- a/e\n+++ b/e\n@@ -1,2 +0,0 @@\n-1\n-2\n") == 0);
+	cgtp_buf_reset(&out);
+	CHECK(cgtp_diff_unified("s", "same\n", 5, "same\n", 5, &out) == CGTP_OK && out.len == 0);
+	cgtp_buf_free(&out);
+}
+
 static void test_usage(void)
 {
 	cgtp_price p;
@@ -673,6 +699,7 @@ static void test_usage(void)
 
 int main(void)
 {
+	test_diff();
 	test_match();
 	test_usage();
 	test_message_roundtrip();

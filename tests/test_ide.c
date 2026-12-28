@@ -141,6 +141,15 @@ static void test_ide_files(const cgtp_toolset_iface *t)
 	CHECK(call(h, "ide_read", "{\"path\":\"link\"}"));
 	CHECK(needs_approval(h, "ide_write", "{\"path\":\"new.txt\",\"content\":\"hi\"}"));
 	CHECK(!call(h, "ide_write", "{\"path\":\"new.txt\",\"content\":\"hi\"}"));
+	{
+		char *view = NULL;
+
+		/* The user reviews a change as a diff. */
+		CHECK(h->preview(h->self, "ide_write", "{\"path\":\"new.txt\",\"content\":\"again\"}",
+		                 &view) == CGTP_OK);
+		CHECK(view && strstr(view, "@@ -1,1 +1,1 @@\n-hi\n") && strstr(view, "+again\n"));
+		free(view);
+	}
 	CHECK(!call(h, "ide_write", "{\"path\":\"new.txt\",\"content\":\"again\"}"));
 	CHECK(call(h, "ide_write", "{\"path\":\".git/hooks/pre-commit\",\"content\":\"x\"}"));
 	CHECK(call(h, "ide_write", "{\"path\":\"/etc/passwd\",\"content\":\"x\"}"));
