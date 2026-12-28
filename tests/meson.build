@@ -12,6 +12,15 @@ test_core = executable('test_core', 'test_core.c',
 
 provider_dir = fs.parent(anthropic_mod.full_path())
 
+test_network = executable('test_network', 'test_network.c',
+  include_directories: inc,
+  dependencies: [module_dep])
+
+test('network', find_program('sh'),
+  args: [files('test_network.sh'), test_network, files('flaky_server.py')],
+  env: {'CGTP_MODULE_PATH': provider_dir},
+  depends: [anthropic_mod], timeout: 60)
+
 test_storage = executable('test_storage', 'test_storage.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, conversation_dep, storage_dep, sqlite_dep])

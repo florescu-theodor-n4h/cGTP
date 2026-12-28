@@ -642,12 +642,16 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 		}
 		err = attempt_once(p, url, api_key, &body, streaming,
 		                   req->tool_count > 0 && callbacks->on_tool_turn != NULL, callbacks, res, &emitted);
-		if (err == CGTP_ERR_RATE_LIMIT && !emitted && attempt < CGTP_ANTHROPIC_MAX_RETRIES) {
+		/* Before any text arrived a retry loses nothing; chat requests have no side effects. */
+		if ((err == CGTP_ERR_RATE_LIMIT || err == CGTP_ERR_NETWORK) && !emitted &&
+		    attempt < CGTP_ANTHROPIC_MAX_RETRIES) {
 			int wait = res->retry_after > 0 ? (res->retry_after > 30 ? 30 : res->retry_after) : 2 << attempt;
 			char notice[160];
 
 			if (callbacks->on_notice) {
 				snprintf(notice, sizeof notice,
+				         err == CGTP_ERR_NETWORK ?
+				         "Network problem, retrying in %ds (attempt %d of %d). Your message is saved." :
 				         "Rate limited or overloaded, retrying in %ds (attempt %d of %d)",
 				         wait, attempt + 2, CGTP_ANTHROPIC_MAX_RETRIES + 1);
 				callbacks->on_notice(callbacks->userdata, notice);

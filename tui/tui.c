@@ -1765,6 +1765,16 @@ static void handle_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_event *ev)
 		copy_code_block(tui);
 		return;
 	}
+	if (!is_code && ch == 18) {
+		/* Ctrl+R: retry or resume, decided by the application. */
+		free(tui->event_text);
+		tui->event_text = malloc(7);
+		if (tui->event_text) {
+			memcpy(tui->event_text, "/retry", 7);
+			set_event(tui, ev, CGTP_UI_EV_SUBMIT, 0);
+		}
+		return;
+	}
 	if (is_code && (ch == KEY_PPAGE || ch == KEY_NPAGE)) {
 		long page = tui->chat_h > 2 ? tui->chat_h - 1 : 1;
 

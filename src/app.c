@@ -51,6 +51,7 @@ struct app {
 	int awaiting;          /* a request is in flight until its terminal event */
 	unsigned generation;
 	int quit;
+	int interrupted; /* the last reply was cut off and can be resumed */
 	time_t draft_saved;
 };
 
@@ -192,6 +193,7 @@ static void enter_conversation(struct app *app)
 {
 	free(app->context);
 	app->context = NULL;
+	app->interrupted = 0;
 	show_conversation(app);
 	if (app->provider_iface->set_model(app->provider, active_model(app)) != CGTP_OK)
 		notice(app, "Error: could not select the model of this chat");
@@ -219,7 +221,7 @@ static char *compose_context(const char *context, const cgtp_message *last)
 	return out;
 }
 
-static void start_request(struct app *app)
+static void start_request(struct app *app, int resume)
 {
 	cgtp_chat_message *msgs;
 	char *composed = NULL;
@@ -230,7 +232,7 @@ static void start_request(struct app *app)
 	if (app->conv->count == 0)
 		return;
 	msgs = calloc(app->conv->count, sizeof *msgs);
-	if (app->context)
+	if (app->context && !resume)
 		composed = compose_context(app->context, cgtp_conversation_last(app->conv));
 	if (!msgs || (app->context && !composed)) {
 		free(msgs);
@@ -253,6 +255,11 @@ static void start_request(struct app *app)
 			msgs[count].len = app->conv->messages[i]->len;
 			count++;
 		}
+		/* A resumed reply is sent as the start of the assistant turn; the API
+		 * rejects trailing whitespace there. */
+		while (resume && count > 0 && msgs[count - 1].len > 0 &&
+		       strchr(" \t\r\n", msgs[count - 1].text[msgs[count - 1].len - 1]))
+			msgs[count - 1].len--;
 	}
 	err = cgtp_api_submit(app->api, msgs, count, NULL, &app->generation);
 	free(msgs);
@@ -261,6 +268,11 @@ static void start_request(struct app *app)
 		notice(app, "Error: could not start the request: %s", cgtp_strerror(err));
 		return;
 	}
+	if (resume) {
+		/* New text extends the stored reply instead of starting another. */
+		app->pending = app->conv->messages[--app->conv->count];
+	}
+	app->interrupted = 0;
 	app->awaiting = 1;
 	app->ui->set_notice(app->tui, NULL);
 	app->ui->set_busy(app->tui, 1);
@@ -301,7 +313,14 @@ static void finish_pending(struct app *app)
 	if (cgtp_conversation_add(app->conv, msg) != CGTP_OK) {
 		cgtp_message_free(msg);
 		notice(app, "Error: out of memory while keeping the reply");
+		return;
 	}
+	/* A resumed reply is already stored; persist() only appends new rows. */
+	if (msg->id != 0 && app->store &&
+	    cgtp_storage_edit_message(app->store, app->conv->id, msg->id, msg->text, msg->len,
+	                              time(NULL)) != CGTP_OK)
+		notice(app, "Warning: the resumed reply could not be saved: %s",
+		       cgtp_storage_errmsg(app->store));
 }
 
 static void on_api_text(struct app *app, const cgtp_api_event *ev)
@@ -327,11 +346,13 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 {
 	const cgtp_provider_result *res = &ev->result;
 	char extra[96] = "";
+	int partial = app->pending && app->pending->len > 0;
 
 	app->awaiting = 0;
 	app->ui->ask_approval(app->tui, NULL, NULL);
 	app->ui->set_busy(app->tui, 0);
 	finish_pending(app);
+	app->interrupted = ev->type != CGTP_API_EV_DONE && partial;
 
 	if (ev->type == CGTP_API_EV_DONE) {
 		if (res->output_tokens > 0)
@@ -346,15 +367,21 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 			app->ui->set_notice(app->tui, NULL);
 		update_status(app, extra);
 	} else if (res->code == CGTP_ERR_CANCELLED) {
-		app->ui->set_notice(app->tui, NULL);
+		if (partial)
+			notice(app, "Stopped. Press Ctrl+R (or /retry) to let the reply continue.");
+		else
+			app->ui->set_notice(app->tui, NULL);
 		update_status(app, "stopped");
 	} else {
 		const char *why = res->message[0] ? res->message : cgtp_strerror(res->code);
 
 		if (res->code == CGTP_ERR_AUTH)
 			notice(app, "Error: %s\nCheck the API key of your provider and restart cgtp.", why);
+		else if (partial)
+			notice(app, "%s\nNothing is lost: your message and the partial reply are saved. "
+			            "Press Ctrl+R (or /retry) to continue the reply when the network is back.", why);
 		else
-			notice(app, "Error: %s\nUse /retry to send the last message again.", why);
+			notice(app, "%s\nYour message is saved. Press Ctrl+R (or /retry) to send it again.", why);
 		update_status(app, "error");
 	}
 	persist(app);
@@ -543,13 +570,15 @@ static void handle_command(struct app *app, const char *line)
 		} else {
 			notice(app, "Error: invalid model name");
 		}
-	} else if (strcmp(cmd, "/retry") == 0) {
+	} else if (strcmp(cmd, "/retry") == 0 || strcmp(cmd, "/continue") == 0) {
 		cgtp_message *last = cgtp_conversation_last(app->conv);
 
-		if (!last || last->role != CGTP_ROLE_USER)
-			notice(app, "Nothing to retry: the last message is not yours.");
+		if (last && last->role == CGTP_ROLE_USER)
+			start_request(app, 0);
+		else if (last && (app->interrupted || strcmp(cmd, "/continue") == 0))
+			start_request(app, 1);
 		else
-			start_request(app);
+			notice(app, "Nothing to retry: the last reply is complete. Use /continue to extend it.");
 	} else if (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0) {
 		app->quit = 1;
 	} else {
@@ -626,7 +655,7 @@ static void handle_submit(struct app *app, const char *text, const char *context
 	}
 	persist(app);
 	refresh_list(app);
-	start_request(app);
+	start_request(app, 0);
 }
 
 static void handle_event(struct app *app, const cgtp_ui_event *ev)

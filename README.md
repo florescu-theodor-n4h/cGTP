@@ -92,6 +92,7 @@ cgtp [--config FILE] [--help] [--version]
 | Ctrl+L | redraw the screen |
 | PgUp / PgDn | scroll history |
 | Ctrl+Y | copy the last code block (or reply) to the clipboard |
+| Ctrl+R | retry after an error, or resume a reply that was cut off |
 | Ctrl+A / Ctrl+E / Ctrl+U / Ctrl+K / Ctrl+W | line editing |
 
 Shift+Enter is not distinguishable from Enter in most terminals, so Alt+Enter
@@ -127,10 +128,18 @@ The unsent prompt is saved with its chat every few seconds, on switching
 and on quit, and comes back when you open the chat again. `/model NAME`
 changes the model of the current chat only.
 
+### Bad networks
+
+Your message is saved before it is sent. If the connection fails before
+the reply starts, cgtp retries on its own with growing pauses. If it fails
+in the middle, the partial reply is kept and saved. Ctrl+R (or `/retry`)
+then lets the model continue exactly where it stopped, in the same message.
+`/continue` extends a reply that finished normally.
+
 ### Commands
 
-`/help`, `/new`, `/clear`, `/title TEXT`, `/delete`, `/retry`, `/model [NAME]`,
-`/quit`.
+`/help`, `/new`, `/clear`, `/title TEXT`, `/delete`, `/retry`, `/continue`,
+`/model [NAME]`, `/quit`.
 
 ### Configuration
 
