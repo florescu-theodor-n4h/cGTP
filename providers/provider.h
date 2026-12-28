@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define CGTP_PROVIDER_IFACE_VERSION 3u
+#define CGTP_PROVIDER_IFACE_VERSION 4u
 
 typedef struct cgtp_provider cgtp_provider;
 
@@ -81,6 +81,9 @@ typedef struct cgtp_provider_result {
 	int retry_after;       /* seconds suggested by the server, 0 if unknown */
 	long input_tokens;
 	long output_tokens;
+	/* Prompt caching, priced differently; not part of input_tokens. */
+	long cache_read_tokens;
+	long cache_write_tokens;
 	char stop_reason[32];  /* e.g. "end_turn", "max_tokens" */
 	char message[512];     /* human readable error, empty on success */
 } cgtp_provider_result;

@@ -398,7 +398,31 @@ out:
 	return err;
 }
 
-/* "/git" lists, "/git share FILE", "/git unshare FILE". */
+/* "/git" lists, "/git share FILE", "/git unshare FILE", "/git status",
+ * "/git diff". The last two are the user's own, so they cover everything. */
+static cgtp_err show_git(const struct git *g, int diff, cgtp_buf *reply)
+{
+	const char *args[4];
+	cgtp_buf out;
+	cgtp_err err;
+	int status = 0;
+
+	args[0] = diff ? "diff" : "status";
+	args[1] = diff ? "--no-ext-diff" : "--short";
+	args[2] = NULL;
+	cgtp_buf_init(&out);
+	err = run_git(g, args, NULL, NULL, &out, &status);
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(reply, diff ? "```diff\n" : "```\n");
+	if (err == CGTP_OK)
+		err = out.len ? cgtp_buf_append(reply, out.data, out.len) :
+		                cgtp_buf_append_str(reply, status == 0 ? "(no changes)\n" : "(git failed)\n");
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(reply, "```");
+	cgtp_buf_free(&out);
+	return err;
+}
+
 static cgtp_err git_command(cgtp_tool_host *host, const char *args, cgtp_buf *reply)
 {
 	struct git *g = (struct git *)host;
@@ -407,6 +431,8 @@ static cgtp_err git_command(cgtp_tool_host *host, const char *args, cgtp_buf *re
 	cgtp_err err = CGTP_OK;
 	size_t i;
 
+	if (strcmp(args, "diff") == 0 || strcmp(args, "status") == 0)
+		return show_git(g, args[0] == 'd', reply);
 	mtx_lock(&g->lock);
 	if (strncmp(args, "share ", 6) == 0) {
 		if (!resolve(g, args + 6, rel, abs))

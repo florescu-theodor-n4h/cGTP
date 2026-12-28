@@ -41,6 +41,11 @@ struct cgtp_tools {
 	int timeout_ms;
 	cgtp_mcp *mcp;
 	int mcp_failed;
+	/* Lazy start: names split from `allow`, offered before the server runs. */
+	int lazy;
+	char *names;
+	cgtp_notice_fn notice;
+	void *notice_data;
 	cgtp_tool_def defs[MAX_DEFS];
 	/* Hosts added by tool modules, and which host owns each offered tool. */
 	const cgtp_tool_host *extra[MAX_EXTRA];
@@ -150,6 +155,28 @@ static const cgtp_tool_host *owner_of(const cgtp_tools *t, const char *name)
 	return NULL;
 }
 
+static size_t offer_stubs(cgtp_tools *t, size_t n)
+{
+	char *p = t->names;
+	const char *end;
+
+	if (!p)
+		return n;
+	end = p + strlen(t->allow);
+	while (p < end && n < MAX_DEFS) {
+		if (*p && interp_of(p) < 0) {
+			t->defs[n].name = p;
+			t->defs[n].description = "Brave Search tool; the search server starts on first "
+			                         "use. Pass the search words as query.";
+			t->defs[n++].schema_json =
+				"{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},"
+				"\"required\":[\"query\"]}";
+		}
+		p += strlen(p) + 1;
+	}
+	return n;
+}
+
 static const cgtp_tool_def *prepare(void *self, cgtp_cancel_fn cancelled, void *cancel_data,
                                     cgtp_notice_fn notice, void *notice_data, size_t *count)
 {
@@ -175,12 +202,18 @@ static const cgtp_tool_def *prepare(void *self, cgtp_cancel_fn cancelled, void *
 			t->refused[i] = 1;
 		}
 	}
-	start_mcp(t, cancelled, cancel_data, notice, notice_data);
-	remote = cgtp_mcp_tools(t->mcp, &nremote);
-	for (i = 0; i < nremote && n < MAX_DEFS; i++) {
-		/* A server must not impersonate the sandboxed interpreters. */
-		if (interp_of(remote[i].name) < 0)
-			t->defs[n++] = remote[i];
+	t->notice = notice;
+	t->notice_data = notice_data;
+	if (t->lazy && t->brave && t->brave_env && !t->mcp_failed && (!t->mcp || cgtp_mcp_dead(t->mcp))) {
+		n = offer_stubs(t, n);
+	} else {
+		start_mcp(t, cancelled, cancel_data, notice, notice_data);
+		remote = cgtp_mcp_tools(t->mcp, &nremote);
+		for (i = 0; i < nremote && n < MAX_DEFS; i++) {
+			/* A server must not impersonate the sandboxed interpreters. */
+			if (interp_of(remote[i].name) < 0)
+				t->defs[n++] = remote[i];
+		}
 	}
 	for (i = 0; i < n; i++)
 		t->owner[i] = NULL;
@@ -310,6 +343,8 @@ static cgtp_err call(void *self, const char *name, const char *input_json, cgtp_
 		                               cancel_data, out, is_error);
 	if (interp >= 0 && t->launcher[interp] && !t->refused[interp])
 		return run_interp(t, interp, input_json, cancelled, cancel_data, out, is_error);
+	if (interp < 0 && t->lazy && t->brave && cgtp_mcp_allowed(t->allow, name))
+		start_mcp(t, cancelled, cancel_data, t->notice, t->notice_data);
 	if (interp < 0 && t->mcp && cgtp_mcp_allowed(t->allow, name)) {
 		err = cgtp_mcp_call(t->mcp, name, input_json, cancelled, cancel_data, out, is_error);
 		if (err != CGTP_ERR_NOT_FOUND)
@@ -362,6 +397,19 @@ cgtp_err cgtp_tools_new(const cgtp_tools_options *cfg, cgtp_tools **out)
 			snprintf(t->brave_env, size, "BRAVE_API_KEY=%s", cfg->brave_api_key);
 		failed |= !t->brave_env;
 	}
+	t->lazy = cfg->lazy_mcp;
+	if (t->lazy && t->allow) {
+		t->names = dup_string(t->allow);
+		if (t->names) {
+			char *p;
+
+			for (p = t->names; *p; p++) {
+				if (*p == ',' || *p == ' ')
+					*p = '\0';
+			}
+		}
+		failed |= !t->names;
+	}
 	if (failed || !t->npx || !t->package || !t->allow) {
 		cgtp_tools_free(t);
 		return CGTP_ERR_NOMEM;
@@ -390,6 +438,7 @@ void cgtp_tools_free(cgtp_tools *t)
 	free(t->npx);
 	free(t->package);
 	free(t->allow);
+	free(t->names);
 	free(t);
 }
 

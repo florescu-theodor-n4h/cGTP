@@ -55,6 +55,9 @@ cgtp_err cgtp_config_defaults(cgtp_config *cfg)
 	cfg->tool_timeout = CGTP_DEFAULT_TOOL_TIMEOUT;
 	cfg->session_tools = 1;
 	cfg->allow_subtasks = 1;
+	cfg->mcp_lazy = 1;
+	cfg->mouse = 1;
+	cfg->web_port = 8737;
 	if (set_string(&cfg->provider, "anthropic", 9) != CGTP_OK ||
 	    set_string(&cfg->model, CGTP_DEFAULT_MODEL, strlen(CGTP_DEFAULT_MODEL)) != CGTP_OK ||
 	    set_string(&cfg->theme, "dark", 4) != CGTP_OK ||
@@ -192,8 +195,9 @@ static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, c
 		return set_string(&cfg->language, val, vlen);
 	}
 	if (is_word(key, klen, "frontend")) {
-		if (!is_word(val, vlen, "tui") && !is_word(val, vlen, "x11")) {
-			fail(errbuf, errcap, "frontend must be tui or x11", NULL, line);
+		if (!is_word(val, vlen, "tui") && !is_word(val, vlen, "x11") &&
+		    !is_word(val, vlen, "web")) {
+			fail(errbuf, errcap, "frontend must be tui, x11 or web", NULL, line);
 			return CGTP_ERR_PARSE;
 		}
 		return set_string(&cfg->frontend, val, vlen);
@@ -219,6 +223,25 @@ static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, c
 			return CGTP_ERR_PARSE;
 		}
 		cfg->thinking_budget = vlen == 1 && val[0] == '0' ? 0 : n;
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "mcp_lazy") || is_word(key, klen, "mouse")) {
+		if (parse_bool(val, vlen, &b) != 0) {
+			fail(errbuf, errcap, "expected true or false", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		if (is_word(key, klen, "mouse"))
+			cfg->mouse = b;
+		else
+			cfg->mcp_lazy = b;
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "web_port")) {
+		if (parse_tokens(val, vlen, &n) != 0 || n < 1024 || n > 65535) {
+			fail(errbuf, errcap, "web_port must be between 1024 and 65535", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		cfg->web_port = n;
 		return CGTP_OK;
 	}
 	if (is_word(key, klen, "tool_timeout")) {
@@ -618,6 +641,29 @@ cgtp_err cgtp_config_load(cgtp_config *cfg, const char *path, char *errbuf, size
 	return err;
 }
 
+int cgtp_config_is_core_key(const char *key)
+{
+	static const char *const spaces[] = { "price.", "budget.", "files.", "pins.", "ide.", "fleet." };
+	size_t i;
+
+	for (i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
+		if (strncmp(key, spaces[i], strlen(spaces[i])) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+const char *cgtp_config_extra(const cgtp_config *cfg, const char *key)
+{
+	size_t i;
+
+	for (i = 0; i < cfg->extra_count; i++) {
+		if (strcmp(cfg->extra_keys[i], key) == 0)
+			return cfg->extra_values[i];
+	}
+	return NULL;
+}
+
 static void drop(char **field)
 {
 	free(*field);
@@ -654,11 +700,23 @@ cgtp_err cgtp_config_apply_policy(cgtp_config *cfg)
 		drop(&cfg->tool_interp_perl);
 		drop(&cfg->tool_shell);
 		drop(&cfg->tool_modules);
-		/* Module settings stay inert without their modules. */
-		while (cfg->extra_count > 0) {
-			cfg->extra_count--;
-			free(cfg->extra_keys[cfg->extra_count]);
-			free(cfg->extra_values[cfg->extra_count]);
+		/* Module settings stay inert without their modules; prices and
+		 * limits still apply. */
+		{
+			size_t i;
+			size_t kept = 0;
+
+			for (i = 0; i < cfg->extra_count; i++) {
+				if (strncmp(cfg->extra_keys[i], "price.", 6) == 0 ||
+				    strncmp(cfg->extra_keys[i], "budget.", 7) == 0) {
+					cfg->extra_keys[kept] = cfg->extra_keys[i];
+					cfg->extra_values[kept++] = cfg->extra_values[i];
+				} else {
+					free(cfg->extra_keys[i]);
+					free(cfg->extra_values[i]);
+				}
+			}
+			cfg->extra_count = kept;
 		}
 	}
 	if (!age && !cfg->policy_restricted)

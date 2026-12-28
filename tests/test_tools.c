@@ -261,7 +261,7 @@ static void test_session(void)
 	if (!s)
 		return;
 	h = cgtp_session_host(s);
-	CHECK(h->prepare(h->self, NULL, NULL, NULL, NULL, &count) && count == 5);
+	CHECK(h->prepare(h->self, NULL, NULL, NULL, NULL, &count) && count == 8);
 
 	CHECK(!session_call(h, "alert_user",
 	                    "{\"level\":\"emergency\",\"preset\":\"crisis\",\"sound\":\"alarm\","
@@ -288,6 +288,23 @@ static void test_session(void)
 	      strcmp(out, "helper says: add 2+2") == 0);
 	CHECK(session_call(h, "subtask", "{}", out, sizeof out));
 	CHECK(cgtp_session_preset("break") && !cgtp_session_preset("nope"));
+
+	{
+		cgtp_session_pin pin = { "rules", "use tabs", 1, 0 };
+
+		CHECK(cgtp_session_set_pins(s, &pin, 1) == CGTP_OK);
+		CHECK(!session_call(h, "pin_list", "{}", out, sizeof out) && strstr(out, "use tabs"));
+		CHECK(session_call(h, "pin_set", "{\"name\":\"rules\",\"text\":\"spaces\"}", out,
+		                   sizeof out) && strstr(out, "user wrote"));
+		/* Without a reviewing model a user pin always stays. */
+		CHECK(session_call(h, "pin_remove", "{\"name\":\"rules\"}", out, sizeof out));
+		CHECK(!cgtp_session_poll(s, &a));
+		CHECK(!session_call(h, "pin_set", "{\"name\":\"todo\",\"text\":\"fix it\"}", out,
+		                    sizeof out));
+		CHECK(cgtp_session_poll(s, &a) && a.kind == CGTP_SESSION_PIN_SET &&
+		      strcmp(a.name, "todo") == 0 && a.body && strcmp(a.body, "fix it") == 0);
+		free(a.body);
+	}
 	cgtp_session_free(s);
 }
 

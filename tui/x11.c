@@ -18,11 +18,20 @@
 #include <X11/Xaw/Box.h>
 #include <X11/Xaw/Command.h>
 #include <X11/Xaw/Label.h>
+#include <X11/Xaw/MenuButton.h>
 #include <X11/Xaw/Paned.h>
+#include <X11/Xaw/SimpleMenu.h>
+#include <X11/Xaw/SmeBSB.h>
+#include <X11/Xaw/Text.h>
+#include <X11/Xaw/TextSrc.h>
 
 #include "json.h"
+#include "match.h"
 #include "tui.h"
 #include "x11_pictures.h"
+
+#define XDND_VERSION 5
+#define DROP_LIMIT (64 * 1024)
 
 struct message {
 	cgtp_ui_role role;
@@ -42,6 +51,14 @@ struct cgtp_tui {
 	XtAppContext app;
 	Display *display;
 	Widget shell, transcript, status, input, buttons[B_COUNT];
+	Widget find, found;
+	cgtp_match *hl;
+	char *shown;      /* what the transcript displays */
+	size_t find_from; /* byte offset where the next match starts */
+	int locked;
+	XawTextPosition kept;
+	Window drag_source;
+	char *find_text;
 
 	struct message *msgs;
 	size_t nmsgs, cap;
@@ -85,6 +102,10 @@ static String fallback[] = {
 	"*Text*Scrollbar.foreground: #00aaaa",
 	"*ShapeStyle: Rectangle",
 	"*showGrip: False",
+	"*SimpleMenu.background: #ffff55",
+	"*SimpleMenu*foreground: #0000aa",
+	"*MenuButton.background: #ffff55",
+	"*found.label:      ",
 	NULL
 };
 
@@ -125,6 +146,71 @@ static void set_text(Widget w, const char *utf8, size_t len)
 	free(clean);
 }
 
+/* Character position of byte offset `n`, as Athena counts in UTF-8. */
+static XawTextPosition position(const char *s, size_t n)
+{
+	XawTextPosition p = 0;
+	size_t i;
+
+	for (i = 0; i < n && s[i]; i++)
+		p += ((unsigned char)s[i] & 0xC0) != 0x80;
+	return p;
+}
+
+/* Selects the next match from `tui->find_from`, wrapping at the end. */
+static void show_match(cgtp_tui *tui)
+{
+	char label[64];
+	size_t len;
+	size_t start;
+	size_t end;
+
+	if (!tui->hl || !tui->shown) {
+		XtVaSetValues(tui->found, XtNlabel, "      ", NULL);
+		return;
+	}
+	len = strlen(tui->shown);
+	if (!cgtp_match_find(tui->hl, tui->shown, len, tui->find_from, &start, &end) &&
+	    !cgtp_match_find(tui->hl, tui->shown, len, 0, &start, &end)) {
+		XawTextUnsetSelection(tui->transcript);
+		XtVaSetValues(tui->found, XtNlabel, "0 found", NULL);
+		return;
+	}
+	tui->find_from = start;
+	XawTextSetInsertionPoint(tui->transcript, position(tui->shown, start));
+	XawTextSetSelection(tui->transcript, position(tui->shown, start), position(tui->shown, end));
+	snprintf(label, sizeof label, "%zu found", cgtp_match_count(tui->hl, tui->shown, len));
+	XtVaSetValues(tui->found, XtNlabel, label, NULL);
+}
+
+static void set_pattern(cgtp_tui *tui, const char *pattern)
+{
+	cgtp_match_free(tui->hl);
+	tui->hl = NULL;
+	if (pattern && *pattern)
+		(void)cgtp_match_new(pattern, &tui->hl);
+	tui->find_from = 0;
+	show_match(tui);
+}
+
+static void find_changed(Widget w, XtPointer client, XtPointer call)
+{
+	cgtp_tui *tui = client;
+	String s = NULL;
+
+	(void)w;
+	(void)call;
+	XtVaGetValues(tui->find, XtNstring, &s, NULL);
+	set_pattern(tui, s);
+}
+
+static void find_next(cgtp_tui *tui)
+{
+	if (tui->hl && tui->shown && tui->shown[tui->find_from])
+		tui->find_from++;
+	show_match(tui);
+}
+
 static void render(cgtp_tui *tui)
 {
 	cgtp_buf all;
@@ -150,7 +236,15 @@ static void render(cgtp_tui *tui)
 		cgtp_buf_append_str(&all, tui->notice);
 		cgtp_buf_append_str(&all, " ***\n");
 	}
+	if (tui->locked)
+		tui->kept = XawTextGetInsertionPoint(tui->transcript);
 	set_text(tui->transcript, all.data ? all.data : "", all.len);
+	if (tui->locked)
+		XawTextSetInsertionPoint(tui->transcript, tui->kept);
+	free(tui->shown);
+	tui->shown = all.data ? cgtp_buf_steal(&all, NULL) : NULL;
+	if (tui->hl)
+		show_match(tui);
 	cgtp_buf_free(&all);
 }
 
@@ -215,6 +309,14 @@ static Boolean give_selection(Widget w, Atom *selection, Atom *target, Atom *typ
 	return True;
 }
 
+static void own_clipboard(cgtp_tui *tui, const char *text)
+{
+	free(tui->clip);
+	tui->clip = dup_string(text);
+	XtOwnSelection(tui->shell, XInternAtom(tui->display, "CLIPBOARD", False), CurrentTime,
+	               give_selection, NULL, NULL);
+}
+
 static void copy_reply(cgtp_tui *tui)
 {
 	size_t i = tui->nmsgs;
@@ -224,11 +326,182 @@ static void copy_reply(cgtp_tui *tui)
 
 		if (m->role != CGTP_UI_ASSISTANT || !m->text.data)
 			continue;
-		free(tui->clip);
-		tui->clip = dup_string(m->text.data);
-		XtOwnSelection(tui->shell, XInternAtom(tui->display, "CLIPBOARD", False), CurrentTime,
-		               give_selection, NULL, NULL);
+		own_clipboard(tui, m->text.data);
 		return;
+	}
+}
+
+/* Menu entries act as if the user typed the command. */
+static void send_command(cgtp_tui *tui, const char *command)
+{
+	free(tui->event_text);
+	tui->event_text = dup_string(command);
+	if (tui->event_text)
+		request(tui, CGTP_UI_EV_SUBMIT, 0);
+}
+
+static const struct {
+	const char *menu, *label, *command; /* command NULL: a prompt action */
+} menu_entries[] = {
+	{ "Prompt", "Copy prompt", NULL },
+	{ "Prompt", "Copy and clear", NULL },
+	{ "Prompt", "Clear", NULL },
+	{ "Money", "Cost...", "/cost" },
+	{ "Money", "Budget...", "/budget" },
+	{ "Money", "Activity...", "/stats" },
+	{ "Tools", "Changes", "/changes" },
+	{ "Tools", "Diff", "/diff" },
+	{ "Tools", "Pins", "/pins" },
+	{ "Tools", "IDE on/off", "/ide" },
+	{ "Tools", "Help", "/help" }
+};
+
+#define MENU_ENTRIES (sizeof menu_entries / sizeof menu_entries[0])
+
+static void menu_chosen(Widget w, XtPointer client, XtPointer call)
+{
+	cgtp_tui *tui = instance;
+	size_t i = (size_t)(long)client;
+
+	(void)w;
+	(void)call;
+	if (menu_entries[i].command) {
+		send_command(tui, menu_entries[i].command);
+		return;
+	}
+	if (i < 2 && *input_string(tui))
+		own_clipboard(tui, input_string(tui));
+	if (i > 0)
+		XtVaSetValues(tui->input, XtNstring, "", NULL);
+}
+
+static void create_menus(cgtp_tui *tui, Widget box)
+{
+	size_t i;
+	Widget menu = NULL;
+
+	for (i = 0; i < MENU_ENTRIES; i++) {
+		Widget entry;
+
+		if (i == 0 || strcmp(menu_entries[i].menu, menu_entries[i - 1].menu) != 0) {
+			Widget button = XtVaCreateManagedWidget(menu_entries[i].menu, menuButtonWidgetClass,
+			                                        box, XtNmenuName, "menu", NULL);
+
+			menu = XtVaCreatePopupShell("menu", simpleMenuWidgetClass, button, NULL);
+		}
+		entry = XtVaCreateManagedWidget(menu_entries[i].label, smeBSBObjectClass, menu, NULL);
+		XtAddCallback(entry, XtNcallback, menu_chosen, (XtPointer)(long)i);
+	}
+	(void)tui;
+}
+
+static int hex(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+	       c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* Dropped files become @references, resolved and checked on sending. */
+static void insert_dropped(cgtp_tui *tui, const char *list, size_t len)
+{
+	cgtp_buf out;
+	size_t i = 0;
+
+	cgtp_buf_init(&out);
+	cgtp_buf_append_str(&out, input_string(tui));
+	while (i < len) {
+		char path[4096];
+		size_t n = 0;
+		size_t end = i;
+
+		while (end < len && list[end] != '\n' && list[end] != '\r')
+			end++;
+		if (end - i > 7 && strncmp(list + i, "file://", 7) == 0) {
+			size_t k = i + 7;
+
+			while (k < end && list[k] != '/')
+				k++;
+			while (k < end && n + 1 < sizeof path) {
+				char c = list[k];
+
+				if (c == '%' && k + 2 < end && hex(list[k + 1]) >= 0 && hex(list[k + 2]) >= 0) {
+					c = (char)(hex(list[k + 1]) * 16 + hex(list[k + 2]));
+					k += 2;
+				}
+				/* Control characters and quotes cannot be referenced. */
+				if ((unsigned char)c < 0x20 || c == '"' || c == 0x7F) {
+					n = 0;
+					break;
+				}
+				path[n++] = c;
+				k++;
+			}
+		}
+		if (n) {
+			cgtp_buf_append_str(&out, out.len ? " @\"" : "@\"");
+			cgtp_buf_append(&out, path, n);
+			cgtp_buf_append_str(&out, "\" ");
+		}
+		i = end + 1;
+	}
+	if (out.data)
+		set_text(tui->input, out.data, out.len);
+	cgtp_buf_free(&out);
+}
+
+static void send_client(cgtp_tui *tui, Window to, const char *type, long flags, long action)
+{
+	XEvent e;
+
+	memset(&e, 0, sizeof e);
+	e.xclient.type = ClientMessage;
+	e.xclient.window = to;
+	e.xclient.message_type = XInternAtom(tui->display, type, False);
+	e.xclient.format = 32;
+	e.xclient.data.l[0] = (long)XtWindow(tui->shell);
+	e.xclient.data.l[1] = flags;
+	e.xclient.data.l[4] = action;
+	XSendEvent(tui->display, to, False, NoEventMask, &e);
+	XFlush(tui->display);
+}
+
+/* The XDND protocol, enough to accept files and text. */
+static void drag_event(Widget w, XtPointer client, XEvent *e, Boolean *go_on)
+{
+	cgtp_tui *tui = client;
+	Display *d = tui->display;
+	Atom selection = XInternAtom(d, "XdndSelection", False);
+	Atom copy = XInternAtom(d, "XdndActionCopy", False);
+
+	(void)go_on;
+	if (e->type == ClientMessage && e->xclient.format == 32) {
+		Atom type = e->xclient.message_type;
+
+		if (type == XInternAtom(d, "XdndEnter", False)) {
+			tui->drag_source = (Window)e->xclient.data.l[0];
+		} else if (type == XInternAtom(d, "XdndPosition", False)) {
+			send_client(tui, (Window)e->xclient.data.l[0], "XdndStatus", 1, (long)copy);
+		} else if (type == XInternAtom(d, "XdndDrop", False)) {
+			XConvertSelection(d, selection, XInternAtom(d, "text/uri-list", False), selection,
+			                  XtWindow(w), (Time)e->xclient.data.l[2]);
+		}
+	} else if (e->type == SelectionNotify && e->xselection.selection == selection) {
+		Atom actual = None;
+		int format = 0;
+		unsigned long items = 0;
+		unsigned long left = 0;
+		unsigned char *data = NULL;
+
+		if (e->xselection.property != None &&
+		    XGetWindowProperty(d, XtWindow(w), e->xselection.property, 0, DROP_LIMIT / 4, True,
+		                       AnyPropertyType, &actual, &format, &items, &left,
+		                       &data) == Success && data && format == 8 && left == 0)
+			insert_dropped(tui, (const char *)data, items);
+		if (data)
+			XFree(data);
+		if (tui->drag_source)
+			send_client(tui, tui->drag_source, "XdndFinished", 1, (long)copy);
+		tui->drag_source = None;
 	}
 }
 
@@ -326,10 +599,42 @@ static void quit_action(Widget w, XEvent *e, String *params, Cardinal *n)
 	}
 }
 
+static void pause_action(Widget w, XEvent *e, String *params, Cardinal *n)
+{
+	(void)w;
+	(void)e;
+	(void)params;
+	(void)n;
+	request(instance, CGTP_UI_EV_PAUSE, 0);
+}
+
+static void lock_action(Widget w, XEvent *e, String *params, Cardinal *n)
+{
+	(void)w;
+	(void)e;
+	(void)params;
+	(void)n;
+	instance->locked = !instance->locked;
+	XtVaSetValues(instance->status, XtNlabel, instance->locked ? "Scroll lock on" :
+	              "Scroll lock off", NULL);
+}
+
+static void next_action(Widget w, XEvent *e, String *params, Cardinal *n)
+{
+	(void)w;
+	(void)e;
+	(void)params;
+	(void)n;
+	find_next(instance);
+}
+
 static XtActionsRec actions[] = {
 	{ "cgtp-submit", submit_action },
 	{ "cgtp-cancel", cancel_action },
-	{ "cgtp-quit", quit_action }
+	{ "cgtp-quit", quit_action },
+	{ "cgtp-pause", pause_action },
+	{ "cgtp-lock", lock_action },
+	{ "cgtp-find-next", next_action }
 };
 
 static void enable(cgtp_tui *tui, enum button b, int on)
@@ -374,6 +679,15 @@ static cgtp_err x_open(const cgtp_tui_options *options, cgtp_tui **out)
 		tui->buttons[i] = XtVaCreateManagedWidget(button_names[i], commandWidgetClass, box, NULL);
 		XtAddCallback(tui->buttons[i], XtNcallback, pressed, (XtPointer)(long)i);
 	}
+	create_menus(tui, box);
+	tui->find = XtVaCreateManagedWidget("find", asciiTextWidgetClass, box, XtNwidth, 220,
+	                                    XtNeditType, XawtextEdit, NULL);
+	tui->found = XtVaCreateManagedWidget("found", labelWidgetClass, box, XtNborderWidth, 0,
+	                                     NULL);
+	XtOverrideTranslations(tui->find, XtParseTranslationTable(
+		"<Key>Return: cgtp-find-next()\n"
+		"<Key>F3: cgtp-find-next()"));
+	XtAddCallback(XawTextGetSource(tui->find), XtNcallback, find_changed, tui);
 	tui->transcript = XtVaCreateManagedWidget("transcript", asciiTextWidgetClass, paned,
 	                                          XtNwidth, 720, XtNheight, 420,
 	                                          XtNscrollVertical, XawtextScrollAlways,
@@ -387,7 +701,15 @@ static cgtp_err x_open(const cgtp_tui_options *options, cgtp_tui **out)
 	XtOverrideTranslations(tui->input, XtParseTranslationTable(
 		"Shift<Key>Return: newline()\n"
 		"<Key>Return: cgtp-submit()\n"
-		"<Key>Escape: cgtp-cancel()"));
+		"<Key>Escape: cgtp-cancel()\n"
+		"<Key>Pause: cgtp-pause()\n"
+		"<Key>Scroll_Lock: cgtp-lock()\n"
+		"<Key>F3: cgtp-find-next()"));
+	XtOverrideTranslations(tui->transcript, XtParseTranslationTable(
+		"<Btn4Down>: scroll-one-line-down() scroll-one-line-down() scroll-one-line-down()\n"
+		"<Btn5Down>: scroll-one-line-up() scroll-one-line-up() scroll-one-line-up()\n"
+		"<Key>Pause: cgtp-pause()\n"
+		"<Key>Scroll_Lock: cgtp-lock()"));
 	XtSetKeyboardFocus(paned, tui->input);
 	enable(tui, B_RUN, 0);
 	enable(tui, B_DENY, 0);
@@ -398,6 +720,14 @@ static cgtp_err x_open(const cgtp_tui_options *options, cgtp_tui **out)
 	tui->pictures = cgtp_x11_pictures_new(module_host, tui->shell);
 	wm_delete = XInternAtom(tui->display, "WM_DELETE_WINDOW", False);
 	XSetWMProtocols(tui->display, XtWindow(tui->shell), &wm_delete, 1);
+	{
+		Atom version = XDND_VERSION;
+
+		XChangeProperty(tui->display, XtWindow(tui->shell),
+		                XInternAtom(tui->display, "XdndAware", False), XA_ATOM, 32,
+		                PropModeReplace, (unsigned char *)&version, 1);
+		XtAddEventHandler(tui->shell, NoEventMask, True, drag_event, tui);
+	}
 	*out = tui;
 	return CGTP_OK;
 }
@@ -425,6 +755,9 @@ static void x_close(cgtp_tui *tui)
 	free(tui->approval);
 	free(tui->event_text);
 	free(tui->clip);
+	free(tui->shown);
+	free(tui->find_text);
+	cgtp_match_free(tui->hl);
 	free(tui);
 	instance = NULL;
 }
@@ -597,6 +930,28 @@ static void x_alert(cgtp_tui *tui, int level, const char *sound, const char *tex
 	x_set_notice(tui, text);
 }
 
+static void x_set_search(cgtp_tui *tui, const char *pattern)
+{
+	if (tui->dirty)
+		render(tui);
+	set_pattern(tui, pattern);
+}
+
+static cgtp_err x_insert_input(cgtp_tui *tui, const char *text)
+{
+	cgtp_buf out;
+	cgtp_err err;
+
+	cgtp_buf_init(&out);
+	err = cgtp_buf_append_str(&out, input_string(tui));
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(&out, text);
+	if (err == CGTP_OK)
+		set_text(tui->input, out.data, out.len);
+	cgtp_buf_free(&out);
+	return err;
+}
+
 static const cgtp_tui_iface x_iface = {
 	x_open,
 	x_close,
@@ -615,7 +970,9 @@ static const cgtp_tui_iface x_iface = {
 	x_get_view,
 	x_set_view,
 	x_suspend,
-	x_alert
+	x_alert,
+	x_set_search,
+	x_insert_input
 };
 
 static const cgtp_module_info x_info = {
