@@ -188,6 +188,22 @@ The config and database live directly in the home directory because creating
 directories would require POSIX calls; the application code only uses ISO C
 and the libraries listed above.
 
+### Policy
+
+For shared or family machines, `policy.*` settings in the config file fix
+what the assistant may do. They are applied once at startup, after the
+environment, so they cannot be undone from inside the program:
+
+| Setting | Effect |
+| --- | --- |
+| `policy.mode=restricted` | removes interpreters, MCP servers, tool modules and subtasks; notices and alerts stay |
+| `policy.age_rating=all\|13\|16\|18` | puts content rules before the system prompt, so a custom prompt cannot override them |
+| `policy.lock_model=true` | the configured model is used for every chat; `/model` is refused |
+| `policy.lock_thinking=true` | `/think` is refused |
+
+Protect the config file itself (owner and permissions) if the policy
+matters; cgtp cannot stop someone who can edit it.
+
 ### Clipboard
 
 `clipboard=` selects the backend; `auto` (the default) tries them in order:

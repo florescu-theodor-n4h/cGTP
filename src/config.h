@@ -56,6 +56,12 @@ typedef struct cgtp_config {
 	int tool_timeout;         /* seconds */
 	int thinking_budget;      /* extended thinking tokens, 0: off */
 	int session_tools;        /* summary, alerts, stop and subtask tools */
+	/* Policy (policy.<key>), applied by cgtp_config_apply_policy(). */
+	int policy_restricted;    /* policy.mode=restricted */
+	int policy_age;           /* policy.age_rating: 0 none, 1 all ages, 13, 16, 18 */
+	int policy_lock_model;    /* /model may not change the model */
+	int policy_lock_thinking; /* /think may not change thinking */
+	int allow_subtasks;       /* cleared by restricted mode */
 	char *tool_modules;       /* comma separated module names, NULL: none */
 	/* Lines "<module>.<key>=<value>", passed on to the tool modules. */
 	char **extra_keys;
@@ -78,6 +84,14 @@ CGTP_API cgtp_err cgtp_config_load(cgtp_config *cfg, const char *path, char *err
 
 /* Applies environment variable overrides. */
 CGTP_API cgtp_err cgtp_config_apply_env(cgtp_config *cfg, char *errbuf, size_t errcap);
+
+/*
+ * Turns the policy settings into the effective configuration, after the
+ * file and the environment were read: restricted mode removes interpreters,
+ * MCP servers, tool modules and subtasks; an age rating adds content rules
+ * to the system prompt. Call once.
+ */
+CGTP_API cgtp_err cgtp_config_apply_policy(cgtp_config *cfg);
 
 /* Config file used when none is given ($CGTP_CONFIG or ~/.cgtp.conf). */
 CGTP_API cgtp_err cgtp_config_default_path(char *out, size_t cap);

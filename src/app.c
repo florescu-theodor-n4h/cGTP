@@ -98,6 +98,9 @@ static void notice(struct app *app, const char *fmt, ...)
 /* The model of the open chat, falling back to the configured default. */
 static const char *active_model(const struct app *app)
 {
+	/* A locked policy wins over models stored with older chats. */
+	if (app->cfg.policy_lock_model)
+		return app->cfg.model;
 	return app->conv && app->conv->model && *app->conv->model ? app->conv->model : app->cfg.model;
 }
 
@@ -825,6 +828,8 @@ static void handle_command(struct app *app, const char *line)
 	} else if (strcmp(cmd, "/model") == 0) {
 		if (!*arg) {
 			notice(app, "Current model: %s", active_model(app));
+		} else if (app->cfg.policy_lock_model) {
+			notice(app, "The model is fixed by the policy of this installation.");
 		} else if (app->provider_iface->set_model(app->provider, arg) == CGTP_OK &&
 		           cgtp_conversation_set_model(app->conv, arg) == CGTP_OK) {
 			app->ui->set_notice(app->tui, NULL);
@@ -848,7 +853,9 @@ static void handle_command(struct app *app, const char *line)
 		long budget = strcmp(arg, "off") == 0 ? 0 :
 		              strncmp(arg, "on", 2) == 0 ? (arg[2] ? strtol(arg + 3, NULL, 10) : 4096) : -1;
 
-		if (budget < 0 || (budget > 0 && (budget < 1024 || budget >= app->cfg.max_tokens)))
+		if (app->cfg.policy_lock_thinking)
+			notice(app, "Thinking is fixed by the policy of this installation.");
+		else if (budget < 0 || (budget > 0 && (budget < 1024 || budget >= app->cfg.max_tokens)))
 			notice(app, "Usage: /think on [BUDGET] or /think off; the budget must be at least "
 			            "1024 and below max_tokens (%d).", app->cfg.max_tokens);
 		else if (app->provider_iface->set_thinking(app->provider, (int)budget) != CGTP_OK)
@@ -1259,6 +1266,8 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 	err = cgtp_config_load(&app.cfg, config_path, errbuf, sizeof errbuf);
 	if (err == CGTP_OK)
 		err = cgtp_config_apply_env(&app.cfg, errbuf, sizeof errbuf);
+	if (err == CGTP_OK)
+		err = cgtp_config_apply_policy(&app.cfg);
 	if (err != CGTP_OK) {
 		fprintf(stderr, "cgtp: configuration error: %s\n", errbuf[0] ? errbuf : cgtp_strerror(err));
 		goto out;
@@ -1273,7 +1282,9 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 	}
 	/* Added before the modules, so none of them can take these names. */
 	if (app.cfg.session_tools && app.tools) {
-		err = cgtp_session_new(app.provider_iface, app.provider, &app.session);
+		/* Without a provider the session has no subtask tool. */
+		err = cgtp_session_new(app.provider_iface,
+		                       app.cfg.allow_subtasks ? app.provider : NULL, &app.session);
 		if (err == CGTP_OK)
 			err = cgtp_tools_add_host(app.tools, cgtp_session_host(app.session));
 		if (err != CGTP_OK) {

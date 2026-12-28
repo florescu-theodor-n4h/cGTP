@@ -445,6 +445,39 @@ static void test_api_worker(void)
 /* Configuration and conversations                                    */
 /* ------------------------------------------------------------------ */
 
+static void test_config_policy(void)
+{
+	cgtp_config cfg;
+	char err[256];
+	const char *text =
+		"system_prompt=Be nice.\n"
+		"tool_interp_python=/jail/python\n"
+		"mcp_brave=true\n"
+		"tool_modules=gpio\n"
+		"gpio.helper=/bin/x\n"
+		"policy.mode=restricted\n"
+		"policy.age_rating=13\n"
+		"policy.lock_model=true\n";
+
+	CHECK(cgtp_config_defaults(&cfg) == CGTP_OK);
+	CHECK(cgtp_config_parse(&cfg, text, strlen(text), err, sizeof err) == CGTP_OK);
+	CHECK(cfg.extra_count == 1 && cfg.policy_lock_model && cfg.policy_age == 13);
+	CHECK(cgtp_config_apply_policy(&cfg) == CGTP_OK);
+	CHECK(!cfg.tool_interp_python && !cfg.mcp_brave && !cfg.tool_modules && cfg.extra_count == 0);
+	CHECK(!cfg.allow_subtasks && cfg.session_tools);
+	CHECK(cfg.system_prompt && strstr(cfg.system_prompt, "teenager") &&
+	      strstr(cfg.system_prompt, "restricted") && strstr(cfg.system_prompt, "Be nice."));
+	CHECK(cfg.system_prompt && strstr(cfg.system_prompt, "Policy:") == cfg.system_prompt);
+	cgtp_config_free(&cfg);
+
+	CHECK(cgtp_config_defaults(&cfg) == CGTP_OK);
+	CHECK(cgtp_config_parse(&cfg, "policy.mode=lax\n", 16, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_parse(&cfg, "policy.nope=1\n", 14, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_parse(&cfg, "thinking_budget=500\n", 20, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_apply_policy(&cfg) == CGTP_OK && cfg.system_prompt == NULL);
+	cgtp_config_free(&cfg);
+}
+
 static void test_config_parse(void)
 {
 	cgtp_config cfg;
@@ -524,6 +557,7 @@ int main(void)
 	test_provider_interface();
 	test_api_worker();
 	test_config_parse();
+	test_config_policy();
 	test_conversation();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);

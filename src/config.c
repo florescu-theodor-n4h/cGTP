@@ -54,6 +54,7 @@ cgtp_err cgtp_config_defaults(cgtp_config *cfg)
 	cfg->sidebar = 0;
 	cfg->tool_timeout = CGTP_DEFAULT_TOOL_TIMEOUT;
 	cfg->session_tools = 1;
+	cfg->allow_subtasks = 1;
 	if (set_string(&cfg->provider, "anthropic", 9) != CGTP_OK ||
 	    set_string(&cfg->model, CGTP_DEFAULT_MODEL, strlen(CGTP_DEFAULT_MODEL)) != CGTP_OK ||
 	    set_string(&cfg->theme, "dark", 4) != CGTP_OK ||
@@ -294,6 +295,52 @@ static cgtp_err apply_module_key(cgtp_config *cfg, const char *key, size_t klen,
 	return CGTP_OK;
 }
 
+/* policy.<key> settings; everything else with a dot belongs to a module. */
+static cgtp_err apply_policy_key(cgtp_config *cfg, const char *key, size_t klen, const char *val,
+                                 size_t vlen, int line, char *errbuf, size_t errcap)
+{
+	int b;
+
+	if (klen < 7 || strncmp(key, "policy.", 7) != 0)
+		return CGTP_ERR_NOT_FOUND;
+	key += 7;
+	klen -= 7;
+	if (is_word(key, klen, "mode")) {
+		if (!is_word(val, vlen, "normal") && !is_word(val, vlen, "restricted")) {
+			fail(errbuf, errcap, "policy.mode must be normal or restricted", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		cfg->policy_restricted = is_word(val, vlen, "restricted");
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "age_rating")) {
+		if (is_word(val, vlen, "none"))
+			cfg->policy_age = 0;
+		else if (is_word(val, vlen, "all"))
+			cfg->policy_age = 1;
+		else if (is_word(val, vlen, "13") || is_word(val, vlen, "16") || is_word(val, vlen, "18"))
+			cfg->policy_age = (val[0] - '0') * 10 + (val[1] - '0');
+		else {
+			fail(errbuf, errcap, "policy.age_rating must be none, all, 13, 16 or 18", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "lock_model") || is_word(key, klen, "lock_thinking")) {
+		if (parse_bool(val, vlen, &b) != 0) {
+			fail(errbuf, errcap, "expected true or false", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		if (is_word(key, klen, "lock_model"))
+			cfg->policy_lock_model = b;
+		else
+			cfg->policy_lock_thinking = b;
+		return CGTP_OK;
+	}
+	fail(errbuf, errcap, "unknown policy setting", NULL, line);
+	return CGTP_ERR_PARSE;
+}
+
 static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const char *val, size_t vlen,
                           int line, char *errbuf, size_t errcap)
 {
@@ -354,6 +401,8 @@ static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const 
 	{
 		cgtp_err err = apply_tool_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
 
+		if (err == CGTP_ERR_NOT_FOUND)
+			err = apply_policy_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
 		if (err == CGTP_ERR_NOT_FOUND)
 			err = apply_module_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
 		if (err != CGTP_ERR_NOT_FOUND)
@@ -552,6 +601,66 @@ cgtp_err cgtp_config_load(cgtp_config *cfg, const char *path, char *errbuf, size
 	err = cgtp_config_parse(cfg, data ? data : "", len, errbuf, errcap);
 	free(data);
 	return err;
+}
+
+static void drop(char **field)
+{
+	free(*field);
+	*field = NULL;
+}
+
+cgtp_err cgtp_config_apply_policy(cgtp_config *cfg)
+{
+	static const char rules_all[] =
+		"Policy: the user may be a child. Keep every answer suitable for all ages: no violence "
+		"in detail, no sexual content, no profanity, no dangerous instructions. Encourage "
+		"asking a trusted adult for help with serious problems.";
+	static const char rules_13[] =
+		"Policy: the user may be a teenager (13+). Avoid sexual content, graphic violence and "
+		"instructions that could cause harm; point to trusted adults or professionals for "
+		"serious problems.";
+	static const char rules_16[] =
+		"Policy: the user may be 16 or older but not an adult. Avoid sexual content and "
+		"instructions that could cause harm.";
+	static const char rules_18[] =
+		"Policy: the user is an adult; normal content rules apply.";
+	static const char rules_restricted[] =
+		"Policy: this is a restricted installation. Do not try to run code, browse or control "
+		"devices; those tools are not available.";
+	const char *age = cfg->policy_age == 1 ? rules_all : cfg->policy_age == 13 ? rules_13 :
+	                  cfg->policy_age == 16 ? rules_16 : cfg->policy_age == 18 ? rules_18 : NULL;
+	size_t size;
+	char *prompt;
+
+	if (cfg->policy_restricted) {
+		cfg->mcp_brave = 0;
+		cfg->allow_subtasks = 0;
+		drop(&cfg->tool_interp_python);
+		drop(&cfg->tool_interp_perl);
+		drop(&cfg->tool_shell);
+		drop(&cfg->tool_modules);
+		/* Module settings stay inert without their modules. */
+		while (cfg->extra_count > 0) {
+			cfg->extra_count--;
+			free(cfg->extra_keys[cfg->extra_count]);
+			free(cfg->extra_values[cfg->extra_count]);
+		}
+	}
+	if (!age && !cfg->policy_restricted)
+		return CGTP_OK;
+	/* Policy rules come first so a configured prompt cannot override them. */
+	size = (age ? strlen(age) : 0) + sizeof rules_restricted + 4 +
+	       (cfg->system_prompt ? strlen(cfg->system_prompt) : 0);
+	prompt = malloc(size);
+	if (!prompt)
+		return CGTP_ERR_NOMEM;
+	snprintf(prompt, size, "%s%s%s%s%s", age ? age : "", age && cfg->policy_restricted ? "\n" : "",
+	         cfg->policy_restricted ? rules_restricted : "",
+	         cfg->system_prompt && *cfg->system_prompt ? "\n\n" : "",
+	         cfg->system_prompt ? cfg->system_prompt : "");
+	free(cfg->system_prompt);
+	cfg->system_prompt = prompt;
+	return CGTP_OK;
 }
 
 cgtp_err cgtp_config_apply_env(cgtp_config *cfg, char *errbuf, size_t errcap)
