@@ -54,6 +54,8 @@ struct app {
 	int quit;
 	int interrupted; /* the last reply was cut off and can be resumed */
 	time_t draft_saved;
+	cgtp_ui_view saved_view;
+	int64_t saved_view_conv; /* -1 before the first save */
 };
 
 static void usage(FILE *out)
@@ -167,12 +169,67 @@ static cgtp_err persist(struct app *app)
 	return err;
 }
 
+/* Stores the window state when it changed since the last save. */
+static void save_view(struct app *app)
+{
+	cgtp_ui_view view;
+	char key[48];
+	char value[32];
+
+	if (!app->store)
+		return;
+	app->ui->get_view(app->tui, &view);
+	if (view.sidebar != app->saved_view.sidebar || app->saved_view_conv < 0) {
+		snprintf(value, sizeof value, "%d", view.sidebar);
+		cgtp_storage_set_setting(app->store, "ui.sidebar", value);
+	}
+	if (app->conv->id != 0 && (app->conv->id != app->saved_view_conv ||
+	                           view.scroll != app->saved_view.scroll)) {
+		snprintf(key, sizeof key, "scroll.%lld", (long long)app->conv->id);
+		snprintf(value, sizeof value, "%ld", view.scroll);
+		cgtp_storage_set_setting(app->store, key, value);
+		snprintf(value, sizeof value, "%lld", (long long)app->conv->id);
+		cgtp_storage_set_setting(app->store, "ui.last_conversation", value);
+	}
+	app->saved_view = view;
+	app->saved_view_conv = app->conv->id;
+}
+
+static long setting_number(struct app *app, const char *key, long fallback)
+{
+	char *value = NULL;
+	char *end;
+	long n;
+
+	if (!app->store || cgtp_storage_get_setting(app->store, key, &value) != CGTP_OK)
+		return fallback;
+	n = strtol(value, &end, 10);
+	if (end == value || *end)
+		n = fallback;
+	free(value);
+	return n;
+}
+
+static void restore_view(struct app *app)
+{
+	cgtp_ui_view view;
+	char key[48];
+
+	view.sidebar = (int)setting_number(app, "ui.sidebar", app->cfg.sidebar);
+	snprintf(key, sizeof key, "scroll.%lld", (long long)app->conv->id);
+	view.scroll = app->conv->id ? setting_number(app, key, 0) : 0;
+	app->ui->set_view(app->tui, &view);
+	app->saved_view = view;
+	app->saved_view_conv = app->conv->id;
+}
+
 /* Records the unsent prompt with its chat so switching never loses it. */
 static void save_draft(struct app *app)
 {
 	const char *text = app->ui->get_draft(app->tui);
 
 	app->draft_saved = time(NULL);
+	save_view(app);
 	if (strcmp(text, app->conv->draft) == 0)
 		return;
 	if (cgtp_conversation_set_draft(app->conv, text) != CGTP_OK) {
@@ -200,6 +257,7 @@ static void enter_conversation(struct app *app)
 		notice(app, "Error: could not select the model of this chat");
 	if (app->ui->set_draft(app->tui, app->conv->draft) != CGTP_OK)
 		notice(app, "Error: could not restore the draft");
+	restore_view(app);
 }
 
 /* ------------------------------------------------------------------ */
@@ -704,6 +762,10 @@ static void handle_event(struct app *app, const cgtp_ui_event *ev)
 	case CGTP_UI_EV_APPROVAL:
 		cgtp_api_answer(app->api, ev->id != 0);
 		break;
+	case CGTP_UI_EV_SUSPEND:
+		save_draft(app);
+		app->ui->suspend(app->tui);
+		break;
 	case CGTP_UI_EV_SAVE:
 		save_file(app, ev->text, ev->context, ev->id != 0);
 		break;
@@ -951,6 +1013,7 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 
 	memset(&app, 0, sizeof app);
 	app.loader = loader;
+	app.saved_view_conv = -1;
 
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -1020,10 +1083,14 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		    cgtp_storage_open(path, &app.store, errbuf, sizeof errbuf) == CGTP_OK) {
 			cgtp_conv_summary *list = NULL;
 			size_t count = 0;
+			long last = setting_number(&app, "ui.last_conversation", 0);
 
-			if (cgtp_storage_list(app.store, &list, &count) == CGTP_OK && count > 0)
-				cgtp_storage_load(app.store, list[0].id, &app.conv);
-			cgtp_storage_free_list(list, count);
+			/* Reopen the chat that was open last, else the newest one. */
+			if (last <= 0 || cgtp_storage_load(app.store, last, &app.conv) != CGTP_OK) {
+				if (cgtp_storage_list(app.store, &list, &count) == CGTP_OK && count > 0)
+					cgtp_storage_load(app.store, list[0].id, &app.conv);
+				cgtp_storage_free_list(list, count);
+			}
 		} else {
 			app.store = NULL;
 		}

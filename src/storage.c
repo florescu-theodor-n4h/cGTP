@@ -102,6 +102,8 @@ static cgtp_err migrate(cgtp_storage *st)
 	err = version < 1 ? exec(st, schema_sql) : CGTP_OK;
 	if (err == CGTP_OK && version < 2)
 		err = exec(st, "ALTER TABLE conversations ADD COLUMN draft TEXT NOT NULL DEFAULT ''");
+	if (err == CGTP_OK && version < 3)
+		err = exec(st, "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
 	if (err == CGTP_OK) {
 		char pragma[64];
 
@@ -485,11 +487,64 @@ cgtp_err cgtp_storage_delete(cgtp_storage *st, int64_t id)
 		err = step_done(st, stmt, "deleting conversation");
 	}
 	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (err == CGTP_OK)
+		err = prepare(st, "DELETE FROM settings WHERE key = 'scroll.' || ?", &stmt);
+	if (err == CGTP_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+		err = step_done(st, stmt, "deleting conversation settings");
+	}
+	sqlite3_finalize(stmt);
 	if (err != CGTP_OK) {
 		tx_rollback(st);
 		return err;
 	}
 	return tx_commit(st);
+}
+
+cgtp_err cgtp_storage_get_setting(cgtp_storage *st, const char *key, char **value)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+
+	if (!st || !key || !value)
+		return CGTP_ERR_INVALID;
+	*value = NULL;
+	err = prepare(st, "SELECT value FROM settings WHERE key=?", &stmt);
+	if (err != CGTP_OK)
+		return err;
+	sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
+	if (sqlite3_step(stmt) == SQLITE_ROW) {
+		const char *v = (const char *)sqlite3_column_text(stmt, 0);
+
+		*value = malloc(strlen(v ? v : "") + 1);
+		if (*value)
+			strcpy(*value, v ? v : "");
+		else
+			err = CGTP_ERR_NOMEM;
+	} else {
+		err = CGTP_ERR_NOT_FOUND;
+	}
+	sqlite3_finalize(stmt);
+	return err;
+}
+
+cgtp_err cgtp_storage_set_setting(cgtp_storage *st, const char *key, const char *value)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+
+	if (!st || !key || !value)
+		return CGTP_ERR_INVALID;
+	err = prepare(st, "INSERT INTO settings (key, value) VALUES (?, ?)"
+	                  " ON CONFLICT(key) DO UPDATE SET value = excluded.value", &stmt);
+	if (err != CGTP_OK)
+		return err;
+	sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, value, -1, SQLITE_STATIC);
+	err = step_done(st, stmt, "saving a setting");
+	sqlite3_finalize(stmt);
+	return err;
 }
 
 cgtp_err cgtp_storage_list(cgtp_storage *st, cgtp_conv_summary **out, size_t *count)

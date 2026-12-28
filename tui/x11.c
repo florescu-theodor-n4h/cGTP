@@ -545,6 +545,26 @@ static cgtp_err x_set_draft(cgtp_tui *tui, const char *text)
 	return CGTP_OK;
 }
 
+/* The window keeps its own geometry through the window manager. */
+static void x_get_view(cgtp_tui *tui, cgtp_ui_view *view)
+{
+	(void)tui;
+	view->scroll = 0;
+	view->sidebar = 0;
+}
+
+static void x_set_view(cgtp_tui *tui, const cgtp_ui_view *view)
+{
+	(void)tui;
+	(void)view;
+}
+
+static void x_suspend(cgtp_tui *tui)
+{
+	XIconifyWindow(tui->display, XtWindow(tui->shell), DefaultScreen(tui->display));
+	XFlush(tui->display);
+}
+
 static const cgtp_tui_iface x_iface = {
 	x_open,
 	x_close,
@@ -559,7 +579,10 @@ static const cgtp_tui_iface x_iface = {
 	x_redraw,
 	x_ask_approval,
 	x_get_draft,
-	x_set_draft
+	x_set_draft,
+	x_get_view,
+	x_set_view,
+	x_suspend
 };
 
 static const cgtp_module_info x_info = {

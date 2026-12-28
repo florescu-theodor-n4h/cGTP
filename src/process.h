@@ -60,6 +60,9 @@ CGTP_API cgtp_err cgtp_proc_read(cgtp_proc *proc, char *buf, size_t cap, int tim
  */
 CGTP_API int cgtp_proc_isolated(cgtp_proc *proc);
 
+/* Stops this process as Ctrl+Z would (SIGTSTP); returns once resumed. */
+CGTP_API void cgtp_proc_suspend_self(void);
+
 typedef struct cgtp_run_result {
 	int exit_status; /* exit code, or 128 + signal number */
 	int truncated;   /* output exceeded the limit and was cut */

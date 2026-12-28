@@ -341,6 +341,11 @@ int cgtp_proc_isolated(cgtp_proc *p)
 	return 0;
 }
 
+void cgtp_proc_suspend_self(void)
+{
+	raise(SIGTSTP);
+}
+
 /* Sandboxes may start new sessions, so the group alone is not enough. */
 static void kill_all(const cgtp_proc *p)
 {

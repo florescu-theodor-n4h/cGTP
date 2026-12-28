@@ -194,7 +194,35 @@ static void test_newer_schema_rejected(void)
 	raw_exec("PRAGMA user_version = 99");
 	CHECK(cgtp_storage_open(DB_PATH, &st, err, sizeof err) == CGTP_ERR_STORAGE);
 	CHECK(st == NULL && strstr(err, "newer version") != NULL);
-	raw_exec("PRAGMA user_version = 2");
+	raw_exec("PRAGMA user_version = 3");
+}
+
+static void test_settings(void)
+{
+	cgtp_storage *st = NULL;
+	cgtp_conversation *conv = cgtp_conversation_new("m");
+	char *value = NULL;
+	char err[256];
+
+	CHECK(cgtp_storage_open(DB_PATH, &st, err, sizeof err) == CGTP_OK);
+	if (!st)
+		return;
+	CHECK(cgtp_storage_get_setting(st, "ui.sidebar", &value) == CGTP_ERR_NOT_FOUND && !value);
+	CHECK(cgtp_storage_set_setting(st, "ui.sidebar", "1") == CGTP_OK);
+	CHECK(cgtp_storage_set_setting(st, "ui.sidebar", "0") == CGTP_OK);
+	CHECK(cgtp_storage_get_setting(st, "ui.sidebar", &value) == CGTP_OK && strcmp(value, "0") == 0);
+	free(value);
+	CHECK(cgtp_storage_save(st, conv) == CGTP_OK);
+	{
+		char key[48];
+
+		snprintf(key, sizeof key, "scroll.%lld", (long long)conv->id);
+		CHECK(cgtp_storage_set_setting(st, key, "42") == CGTP_OK);
+		CHECK(cgtp_storage_delete(st, conv->id) == CGTP_OK);
+		CHECK(cgtp_storage_get_setting(st, key, &value) == CGTP_ERR_NOT_FOUND);
+	}
+	cgtp_conversation_free(conv);
+	cgtp_storage_close(st);
 }
 
 static void test_migration_draft_and_edit(void)
@@ -263,6 +291,7 @@ int main(void)
 	test_persistence_clear_delete();
 	test_newer_schema_rejected();
 	test_migration_draft_and_edit();
+	test_settings();
 	remove(DB_PATH);
 
 	if (failures) {

@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define CGTP_TUI_IFACE_VERSION 2u
+#define CGTP_TUI_IFACE_VERSION 3u
 
 typedef enum cgtp_ui_role {
 	CGTP_UI_USER = 0,
@@ -42,7 +42,8 @@ typedef enum cgtp_ui_event_type {
 	CGTP_UI_EV_APPROVAL, /* id: non-zero when the user allowed the request */
 	/* text: file name; context: content to save, NULL for the whole chat;
 	 * id: non-zero to overwrite an existing file */
-	CGTP_UI_EV_SAVE
+	CGTP_UI_EV_SAVE,
+	CGTP_UI_EV_SUSPEND  /* Ctrl+Z: save state, then call suspend() */
 } cgtp_ui_event_type;
 
 typedef struct cgtp_ui_event {
@@ -69,6 +70,12 @@ typedef struct cgtp_tui_options {
 } cgtp_tui_options;
 
 typedef struct cgtp_tui cgtp_tui;
+
+/* Window state kept across sessions. */
+typedef struct cgtp_ui_view {
+	long scroll; /* rows scrolled up from the bottom */
+	int sidebar;
+} cgtp_ui_view;
 
 typedef struct cgtp_tui_iface {
 	cgtp_err (*open)(const cgtp_tui_options *options, cgtp_tui **out);
@@ -98,6 +105,11 @@ typedef struct cgtp_tui_iface {
 	/* The unsent prompt. The result is valid until the next call. */
 	const char *(*get_draft)(cgtp_tui *tui);
 	cgtp_err (*set_draft)(cgtp_tui *tui, const char *text);
+	void (*get_view)(cgtp_tui *tui, cgtp_ui_view *view);
+	/* Applies after the messages of the chat were added. */
+	void (*set_view)(cgtp_tui *tui, const cgtp_ui_view *view);
+	/* Gives the terminal back and stops the process until it is resumed. */
+	void (*suspend)(cgtp_tui *tui);
 } cgtp_tui_iface;
 
 #ifdef __cplusplus

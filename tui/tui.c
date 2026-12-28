@@ -19,6 +19,7 @@
 #include "text.h"
 #include "tui.h"
 #include "viewer.h"
+#include "process.h"
 
 #define MAX_INPUT_ROWS 6
 #define SIDEBAR_WIDTH 30
@@ -27,6 +28,7 @@
 #define SPINNER_MS 90
 #define FLASH_MS 3000
 #define APPROVAL_GUARD_MS 500
+#define GAP_REDRAW_MS 3000
 
 enum ui_mode { MODE_INSERT, MODE_NORMAL, MODE_PANEL, MODE_CMDLINE, MODE_VIEWER, MODE_APPROVAL };
 
@@ -120,6 +122,7 @@ struct cgtp_tui {
 	cgtp_viewer viewer;
 	enum ui_mode return_mode;
 	long long approval_at;
+	long long last_poll;
 	cgtp_clipboard clip;
 
 	attr_t attrs[CGTP_ST_COUNT];
@@ -1819,6 +1822,10 @@ static void handle_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_event *ev)
 		copy_code_block(tui);
 		return;
 	}
+	if (!is_code && ch == 26) {
+		set_event(tui, ev, CGTP_UI_EV_SUSPEND, 0);
+		return;
+	}
 	if (!is_code && ch == 18) {
 		/* Ctrl+R: retry or resume, decided by the application. */
 		free(tui->event_text);
@@ -1976,6 +1983,20 @@ static int tui_poll(cgtp_tui *tui, int timeout_ms, cgtp_ui_event *ev)
 	free(tui->event_context);
 	tui->event_context = NULL;
 
+	/*
+	 * A long gap between polls means the process was stopped (SIGSTOP
+	 * cannot be caught) or the machine slept: the terminal may have been
+	 * used meanwhile, so repaint everything.
+	 */
+	{
+		long long now = now_ms();
+
+		if (tui->last_poll && now - tui->last_poll > GAP_REDRAW_MS) {
+			clearok(stdscr, TRUE);
+			tui->dirty = 1;
+		}
+		tui->last_poll = now;
+	}
 	tick(tui);
 	if (tui->dirty && !peek_key(tui))
 		draw(tui);
@@ -2202,6 +2223,35 @@ static cgtp_err tui_set_draft(cgtp_tui *tui, const char *text)
 	return text && *text ? cgtp_input_insert(&tui->input, text, strlen(text)) : CGTP_OK;
 }
 
+static void tui_get_view(cgtp_tui *tui, cgtp_ui_view *view)
+{
+	view->scroll = tui->scroll;
+	view->sidebar = tui->sidebar;
+}
+
+static void tui_set_view(cgtp_tui *tui, const cgtp_ui_view *view)
+{
+	tui->sidebar = view->sidebar != 0;
+	if (!tui->sidebar && tui->mode == MODE_PANEL)
+		tui->mode = MODE_INSERT;
+	relayout(tui);
+	/* Without this the first draw would treat every row as new output. */
+	tui->last_total = total_rows(tui);
+	tui->scroll = view->scroll > 0 ? view->scroll : 0;
+	tui->dirty = 1;
+}
+
+static void tui_suspend(cgtp_tui *tui)
+{
+	def_prog_mode();
+	endwin();
+	cgtp_proc_suspend_self();
+	reset_prog_mode();
+	clearok(stdscr, TRUE);
+	tui->last_poll = now_ms();
+	tui->dirty = 1;
+}
+
 static const cgtp_tui_iface tui_iface = {
 	tui_open,
 	tui_close,
@@ -2216,7 +2266,10 @@ static const cgtp_tui_iface tui_iface = {
 	tui_redraw,
 	tui_ask_approval,
 	tui_get_draft,
-	tui_set_draft
+	tui_set_draft,
+	tui_get_view,
+	tui_set_view,
+	tui_suspend
 };
 
 static const cgtp_module_info tui_info = {
