@@ -15,6 +15,7 @@
 #include "message.h"
 #include "sandbox.h"
 #include "session.h"
+#include "tools.h"
 
 static int failures;
 
@@ -99,6 +100,39 @@ static void test_mcp(const char *server)
 
 	o.require_isolation = 1;
 	CHECK(cgtp_mcp_start(&o, NULL, NULL, &mcp, err, sizeof err) == CGTP_ERR_UNSUPPORTED);
+}
+
+/* A lazy set offers stubs and starts the server on the first call only. */
+static void test_lazy_mcp(const char *npx)
+{
+	cgtp_tools_options o = { 0 };
+	cgtp_tools *t = NULL;
+	const cgtp_tool_host *h;
+	const cgtp_tool_def *defs;
+	cgtp_buf out;
+	size_t count = 0;
+	int is_error = 1;
+
+	o.mcp_brave = 1;
+	o.brave_api_key = "not-a-key";
+	o.npx_path = npx;
+	o.brave_tools = "echo";
+	o.lazy_mcp = 1;
+	CHECK(cgtp_tools_new(&o, &t) == CGTP_OK && t);
+	if (!t)
+		return;
+	h = cgtp_tools_host(t);
+	defs = h->prepare(h->self, NULL, NULL, NULL, NULL, &count);
+	CHECK(count == 1 && strcmp(defs[0].name, "echo") == 0 &&
+	      strstr(defs[0].description, "first use"));
+	cgtp_buf_init(&out);
+	CHECK(h->call(h->self, "echo", "{\"text\":\"hi\"}", NULL, NULL, &out, &is_error) == CGTP_OK);
+	CHECK(!is_error && out.data && strcmp(out.data, "hi") == 0);
+	/* Once running, the server's own description is offered. */
+	defs = h->prepare(h->self, NULL, NULL, NULL, NULL, &count);
+	CHECK(count == 1 && !strstr(defs[0].description, "first use"));
+	cgtp_buf_free(&out);
+	cgtp_tools_free(t);
 }
 
 /* A provider that asks for one tool, then reports what came back. */
@@ -314,6 +348,8 @@ int main(int argc, char **argv)
 	test_policy();
 	if (argc > 1)
 		test_mcp(argv[1]);
+	if (argc > 2)
+		test_lazy_mcp(argv[2]);
 	test_tool_loop();
 	test_session();
 	return failures ? 1 : 0;

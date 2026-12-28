@@ -680,6 +680,7 @@ static cgtp_err x_open(const cgtp_tui_options *options, cgtp_tui **out)
 		XtAddCallback(tui->buttons[i], XtNcallback, pressed, (XtPointer)(long)i);
 	}
 	create_menus(tui, box);
+	XtVaCreateManagedWidget("Find:", labelWidgetClass, box, XtNborderWidth, 0, NULL);
 	tui->find = XtVaCreateManagedWidget("find", asciiTextWidgetClass, box, XtNwidth, 220,
 	                                    XtNeditType, XawtextEdit, NULL);
 	tui->found = XtVaCreateManagedWidget("found", labelWidgetClass, box, XtNborderWidth, 0,

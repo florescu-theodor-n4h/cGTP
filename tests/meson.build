@@ -63,7 +63,7 @@ test_tools = executable('test_tools', 'test_tools.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, api_dep, sandbox_dep, tools_dep, session_dep])
 
-test('tools', test_tools, args: [files('fake_mcp.py')])
+test('tools', test_tools, args: [files('fake_mcp.py'), files('fake_npx.sh')])
 
 test_sandbox = executable('test_sandbox', 'test_sandbox.c',
   include_directories: inc,
@@ -91,6 +91,10 @@ if python3.found() and bittyhttp_dep.found()
   test('web', python3,
     args: [files('test_web.py'), cgtp_exe, files('../tools/mock-anthropic.py')],
     depends: [cgtp_exe, app_mod, web_mod, anthropic_mod], timeout: 60)
+  test('fleet', python3,
+    args: [files('test_fleet.py'), cgtp_exe],
+    env: {'PYTHONDONTWRITEBYTECODE': '1'},
+    depends: [cgtp_exe, app_mod, web_mod, anthropic_mod, ide_mod, index_mod], timeout: 60)
 endif
 
 if sh.found() and readelf.found()
