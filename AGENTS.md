@@ -7,15 +7,19 @@ summary. License: AGPL-3.0-or-later (every source file carries an SPDX header).
 ## What cgtp is
 
 A minimal native C terminal chat client for the Claude API. It is NOT an
-agent: do not add tools, function calling, MCP, shell execution, file access
-or autonomous workflows. Do not add features nobody asked for.
+agent: no autonomous workflows, no file access. Tools exist only as the
+closed, opt-in set in `src/tools.c` (Brave Search over MCP, interpreters
+behind a verified sandbox, each run approved by the user). Never add a tool
+that runs without the sandbox checks of `src/sandbox.c`, never let the model
+choose programs or paths, and do not add features nobody asked for.
 
 ## Build, test, run
 
 ```sh
 meson setup build                  # fetches the prettyprint wrap on first run
 ninja -C build
-meson test -C build                # render, core, storage, dynamic-linking
+meson test -C build                # render, core, storage, process, tools, sandbox,
+                                   # clip-x11 (Xvfb), dynamic-linking
 sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
 ./build/src/cgtp --help
 ```
@@ -39,9 +43,14 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
    `fork`, `poll`, `strncasecmp`, `wcwidth`, signals. Use ISO C plus the
    allowed libraries. Display widths come from `tui/text.c`.
    (`-D_XOPEN_SOURCE` only appears through the ncurses pkg-config flags.)
-3. Allowed third-party libraries: libltdl, ncursesw, sqlite3, libcurl, and the
-   `prettyprint` subproject. Anything new needs a Meson wrap or an installed
-   shared library, agreed first.
+   The single exception is the platform layer, `src/process.c` and
+   `src/sandbox.c` (built with `-D_XOPEN_SOURCE=700`): child processes go
+   through `posix_spawn` there, never `system()`, `popen()` or a shell.
+3. Allowed third-party libraries: libltdl, ncursesw, sqlite3, libcurl, the
+   `prettyprint` subproject, and optionally libX11/libXt/libXaw for the X11
+   modules. Anything new needs a Meson wrap or an installed shared library,
+   agreed first. External programs (`wl-copy`, `npx`, sandbox launchers) are
+   optional and only started through `libcgtp_process`.
 4. Everything is dynamically linked. No static libraries, no
    `default_library=static`, no `prefer_static`. Every `src/` module is a
    `shared_library`; providers are `shared_module`s loaded through libltdl
@@ -53,7 +62,13 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
    errors; never crash on malformed provider data.
 7. Storage updates are single SQLite transactions. A failed save must leave
    both the database and the in-memory conversation unchanged.
-8. Never hard-code secrets. Never log API keys.
+8. Never hard-code secrets. Never log API keys. Child processes get a
+   reduced environment; a key goes only to the process that needs it.
+9. Model-written code runs only through a launcher that passes
+   `cgtp_sandbox_verify()` right before the run, after the user approved
+   that exact code, with `require_isolation` set.
+
+See `MODULES.md` for the dependency graph; keep it current.
 
 ## Layout
 
@@ -62,12 +77,16 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
 | `src/main.c` | thin executable: creates the loader, opens module `app` |
 | `src/module.[ch]` | module ABI (`cgtp_module_info`), ltdl-based loader |
 | `src/app.[ch]` | controller; loads `tui` and `provider_<name>` modules |
-| `src/api.[ch]` | C11 worker thread + event queue around a provider |
+| `src/api.[ch]` | C11 worker thread + event queue around a provider, tool loop, approvals |
 | `src/stream.[ch]` | incremental SSE parser, thread-safe queue |
 | `src/message`, `json`, `conversation`, `config`, `storage` | data model, JSON, INI config, SQLite |
-| `tui/` | `tui.h` (module interface), ncurses UI, `render.c` (Markdown + prettyprint), `highlight.c`, `input.c`, `text.c` |
-| `providers/provider.h` | provider ABI; `providers/anthropic/` implementation |
-| `tests/` | `test_core`, `test_render`, `test_storage` |
+| `src/process.[ch]`, `src/sandbox.[ch]` | platform layer: `posix_spawn`, isolation probe, sandbox verifier |
+| `src/tools.[ch]`, `src/mcp.[ch]`, `src/toolhost.h` | closed tool set, MCP stdio client, worker/tool contract |
+| `tui/` | `tui.h` (front end interface), ncurses UI, `render.c`, `highlight.c`, `input.c`, `text.c`, `blocks.c`, `viewer.c`, `clipboard.c` |
+| `tui/x11.c`, `tui/clip_x11.c`, `tui/clipsink.h` | optional Athena front end, X11 selection module and its interface |
+| `providers/provider.h`, `providers/http.[ch]` | provider ABI, shared libcurl transport |
+| `providers/anthropic/`, `providers/openai/` | main provider (with tools), secondary OpenAI-compatible provider |
+| `tests/` | `test_core`, `test_render`, `test_storage`, `test_process`, `test_tools`, `test_sandbox.sh`, `test_clip_x11` |
 | `subprojects/` | `prettyprint.wrap` and its Meson overlay |
 | `docs/TIMELINE.md` | project history by phase |
 
@@ -97,6 +116,11 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
   `is_cancelled` through the callbacks (a late cancel must not hit the next request).
 - Config and database are single files in `$HOME` because directory creation
   is not available without POSIX.
+- The terminal UI renders each message block by block (`tui/blocks.c`); the
+  block offsets index the message source, which is what edits splice.
+- Messages from `CGTP_UI_INFO` are not part of the conversation; the UI
+  converts its message index before emitting `CGTP_UI_EV_EDIT_BLOCK`.
+- The isolation probe reads `/proc`; it is Linux specific and fails closed.
 
 ## Commits and Git
 

@@ -65,6 +65,27 @@ what was actually run.
   leaks in our code (about 8 KB of terminfo caches are reported only because
   ltdl unloads libncursesw before exit).
 
+## Phase 7: Navigation, tools and front ends (2026-12-27)
+
+- Platform layer: `posix_spawn` process module with environment filter,
+  limits, process-group kill and a `/proc` isolation probe; sandbox verifier
+  (path and ownership checks, `__sandbox__` answer, escape canary).
+- Block navigation in the terminal UI: select, pin as context, edit, delete,
+  full-screen copy view, `:` command line, `/` search, typing goes straight
+  to the prompt; the panel returns to typing after opening a chat.
+- Per-chat model and saved drafts (schema version 2, migration tested).
+- Clipboard backends: xterm OSC 52, `wl-copy`, X11 selection module.
+- Tool use in the Anthropic provider, the worker's tool loop with user
+  approval, Brave Search over MCP, sandboxed Python/Perl/shell.
+- Shared HTTP library, secondary OpenAI-compatible provider, Athena front end.
+- `MODULES.md` with the dependency graph.
+- Verified: all tests including real bubblewrap jails (accepted) and escape
+  attempts (refused); the X11 clipboard read back by `xclip` under Xvfb; the
+  X11 front end rendered under Xvfb; TUI smoke test against
+  `tools/mock-anthropic.py` (streaming, block selection, viewer, pinned
+  context, search, edit, delete, drafts and per-chat model across a
+  restart); new tests clean under valgrind.
+
 ## Decisions worth remembering
 
 - Data lives in `~/.cgtp.conf` and `~/.cgtp.db`: creating directories needs

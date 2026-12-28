@@ -2,10 +2,12 @@
 
 A minimal native terminal client for the Claude API, written in C.
 
-cgtp is a chat client, nothing more: streamed replies, readable Markdown,
-syntax highlighted code blocks and conversations that survive restarts. It
-has no tools, no function calling, no MCP, no file or shell access and no
-autonomous workflows.
+cgtp is a chat client first: streamed replies, readable Markdown, syntax
+highlighted code blocks and conversations that survive restarts. Tools are
+off by default. When you configure them, the model can search the web
+through the Brave Search MCP server, or run Python, Perl or shell code, but
+only inside a sandbox you provide, only after cgtp has verified it, and only
+when you approve each run. There is no file or shell access outside that.
 
 Licensed under the GNU Affero General Public License v3.0 or later
 (see `LICENSE`).
@@ -20,8 +22,15 @@ Licensed under the GNU Affero General Public License v3.0 or later
 - Multiline input, scrollable history, Unicode (wide characters included),
   live terminal resizing, dark and light themes
 - Conversations stored in SQLite with atomic transactions, a navigation panel
-  to switch between and delete them
-- Copy the last code block to the clipboard through the terminal (OSC 52)
+  to switch between and delete them; each chat keeps its own model and its
+  half-written prompt
+- Block navigation: select, pin, edit, delete and copy single paragraphs or
+  code blocks; pinned blocks become the context of your next question
+- A clean full-screen view for copying, `:` commands and `/` search
+- Clipboard through OSC 52, xterm, `wl-copy` or an X11 selection module
+- Optional tools: Brave Search (MCP) and sandboxed Python/Perl/shell
+- Optional providers: OpenAI-compatible servers (OpenAI, Ollama, ...)
+- Optional Athena (X11) front end with a TempleOS look
 - Rate limit handling with automatic, cancellable retries
 
 ## Requirements
@@ -77,9 +86,9 @@ cgtp [--config FILE] [--help] [--version]
 | Enter | send the message |
 | Alt+Enter, Ctrl+J | new line (pasted text keeps its line breaks) |
 | Ctrl+C | stop the running reply, otherwise quit |
-| Esc | stop the running reply, otherwise toggle normal mode |
+| Esc | stop the running reply, otherwise select blocks (normal mode) |
 | Ctrl+N | new conversation |
-| Ctrl+B | show/focus the conversation panel |
+| Ctrl+B | show/focus the conversation panel (again: hide it) |
 | Ctrl+L | redraw the screen |
 | PgUp / PgDn | scroll history |
 | Ctrl+Y | copy the last code block (or reply) to the clipboard |
@@ -88,12 +97,35 @@ cgtp [--config FILE] [--help] [--version]
 Shift+Enter is not distinguishable from Enter in most terminals, so Alt+Enter
 and Ctrl+J insert newlines instead.
 
-Normal mode (after Esc) is vim-inspired: `j`/`k` scroll, `Ctrl+D`/`Ctrl+U` half
-pages, `g`/`G` top/bottom, `y` copy code, `Y` copy reply, `[`/`]` previous/next
-conversation, `/` start a command, `i` back to typing, `q` quit.
+Normal mode (after Esc) works on blocks: a block is a paragraph, a list or
+a fenced code block. Keys are vim-inspired:
 
-In the panel (Ctrl+B): `j`/`k` or arrows move, Enter opens, `d` deletes, `n`
-starts a new conversation, Esc returns to the input.
+| Key | Action |
+| --- | --- |
+| `j` / `k`, arrows | next / previous block (tall blocks scroll first) |
+| `g` / `G` | first / last block |
+| `Space` or `v` | pin or unpin the block (pinned blocks are marked with a dot) |
+| `Enter` | show the block, or all pinned blocks, in a clean window for copying |
+| `y` | copy the block (pinned blocks if any; code without its fences) |
+| `e` | edit the block in the input area: Enter saves, Esc cancels |
+| `dd` | delete the block (a message without blocks is removed) |
+| `:` | command line: `:q`, `:y`, `:e`, `:d`, `:view`, `:noh`, or any `/command` without the slash, e.g. `:model NAME` |
+| `/` | search blocks; `n` / `N` repeat |
+| `[` / `]` | previous / next conversation |
+| `i`, `a`, Backspace | back to the input |
+| any other key | goes straight into the input |
+
+When you send a message while blocks are pinned, the request contains only
+those blocks and your question, not the whole history. The pins are then
+cleared. The stored conversation is unaffected.
+
+In the panel (Ctrl+B): `j`/`k` or arrows move, Enter opens the chat and
+returns to typing, `dd` deletes, `n` starts a new chat, Tab or typing goes
+back to the input.
+
+The unsent prompt is saved with its chat every few seconds, on switching
+and on quit, and comes back when you open the chat again. `/model NAME`
+changes the model of the current chat only.
 
 ### Commands
 
@@ -108,11 +140,15 @@ file:
 
 | Variable | Setting |
 | --- | --- |
-| `ANTHROPIC_API_KEY` | API key (never hard-coded) |
-| `ANTHROPIC_BASE_URL` | API endpoint |
-| `CGTP_PROVIDER`, `CGTP_MODEL`, `CGTP_MAX_TOKENS` | provider, model, output limit |
-| `CGTP_THEME`, `CGTP_STREAMING` | `dark`/`light`, `true`/`false` |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | key and endpoint (provider `anthropic` only) |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | key and endpoint (provider `openai` only) |
+| `CGTP_PROVIDER`, `CGTP_MODEL`, `CGTP_MAX_TOKENS` | provider, default model, output limit |
+| `CGTP_THEME`, `CGTP_STREAMING`, `CGTP_FRONTEND` | `dark`/`light`, `true`/`false`, `tui`/`x11` |
 | `CGTP_DB` | database file (default `~/.cgtp.db`) |
+| `BRAVE_API_KEY` | key for the Brave Search MCP server |
+
+A provider's key is only applied when that provider is selected, so a key
+never reaches a server it was not issued for.
 
 The config and database live directly in the home directory because creating
 directories would require POSIX calls; the application code only uses ISO C
@@ -120,19 +156,110 @@ and the libraries listed above.
 
 ### Clipboard
 
-Copying uses the OSC 52 terminal escape sequence. Most modern terminals support
-it (kitty, WezTerm, iTerm2, foot, Alacritty, xterm with `allowWindowOps`); inside
-tmux enable `set -g set-clipboard on`.
+`clipboard=` selects the backend; `auto` (the default) tries them in order:
+
+1. `wayland`: `wl-copy` from wl-clipboard, when `$WAYLAND_DISPLAY` is set.
+   It is optional; cgtp starts it with `posix_spawn`, no shell, a reduced
+   environment and a time limit.
+2. `x11`: the optional `cgtp_clip_x11` module, when `$DISPLAY` is set. It
+   owns CLIPBOARD and PRIMARY and serves them from its own thread. The
+   contents last while cgtp runs, unless a clipboard manager keeps them.
+3. `xterm`: OSC 52 for both selections, when `$XTERM_VERSION` is set (xterm
+   needs `allowWindowOps`).
+4. `osc52`: the OSC 52 terminal sequence (kitty, WezTerm, iTerm2, foot,
+   Alacritty; in tmux `set -g set-clipboard on`).
+
+### Providers
+
+`provider=anthropic` is the main implementation. `provider=openai` speaks
+the OpenAI chat completions format, for OpenAI itself
+(`base_url=https://api.openai.com/v1/chat/completions`) or local servers such
+as Ollama (the default `http://localhost:11434/v1/chat/completions`). Set
+`model=` to a model the server has. It is text-only: tools are not offered
+to it.
+
+### X11 front end
+
+`frontend=x11` (or `CGTP_FRONTEND=x11`) opens a small Athena window instead
+of the terminal UI: white paper, blue fixed font, yellow buttons. Text is
+UTF-8 through Athena's international mode, so use a UTF-8 locale. Enter
+sends, Shift+Enter adds a line, Esc stops; the buttons do the rest. It is
+built when libXaw is found (`-Dx11=enabled` to require it).
+
+## Tools (optional)
+
+Tools are off until configured. The model can only use this closed set:
+
+| Tool | Enabled by |
+| --- | --- |
+| Brave Search (`brave_*`) | `mcp_brave=true` and `BRAVE_API_KEY` |
+| `run_python` | `tool_interp_python=/path/to/jail/python` |
+| `run_perl` | `tool_interp_perl=/path/to/jail/perl` |
+| `run_shell` | `tool_shell=/path/to/jail/sh` |
+
+**Brave Search** runs `npx -y @brave/brave-search-mcp-server --transport
+stdio` (override with `npx_path=` and `mcp_brave_package=`). Only tools named
+in `mcp_brave_tools=` are offered; anything else the server advertises is
+ignored and refused. The server gets a minimal environment: `PATH`, `HOME`,
+locale, proxy settings and the key. With `mcp_require_sandbox=true` it must
+run isolated, for instance when `npx_path` points into a jail.
+
+**Interpreters** run model-written code only through a launcher you provide.
+cgtp checks it again before **every** run and refuses it unless all of
+these hold:
+
+1. The launcher is an absolute path, and it and a file named `sandbox` lie
+   directly in the same directory after resolving symlinks (no `..`, no
+   escaping links). The directory, the two files and the parent directories
+   are owned by you or root and writable by nobody else.
+2. Executed with `$0` set to `__sandbox__`, `sandbox` prints a line starting
+   with `Sandbox enabled w/ ` that names a known mechanism: namespaces,
+   chroot, bwrap/bubblewrap, firejail, nsjail, minijail, seccomp,
+   systemd-nspawn, podman, docker, gVisor/runsc or firecracker.
+3. **Escape canary**: a test program runs through the launcher. It must not
+   be able to read a random secret cgtp just wrote into `$HOME`, nor create
+   a file in the launcher's directory.
+4. **Isolation check**: when the program first prints anything, cgtp
+   inspects every process it started via `/proc`. Each must differ from cgtp
+   in mount or PID namespace, root directory or seccomp mode. Otherwise the
+   whole process tree is killed and its output discarded. Daemonising does
+   not escape this check.
+
+The code goes to the launcher on standard input. Before each run cgtp shows
+it to you full screen with the launcher path, and runs it only after you
+press `y` (typed-ahead keys are discarded, and a short delay guards against
+accidental presses). Runs have a time limit (`tool_timeout=`, seconds), an
+output limit and a reduced environment. A reply may contain at most 12 tool
+rounds.
+
+An example jail directory using bubblewrap:
+
+```sh
+# /opt/jail/sandbox
+#!/bin/sh
+[ "$0" = __sandbox__ ] && echo "Sandbox enabled w/ namespaces (bwrap)"
+
+# /opt/jail/python
+#!/bin/sh
+exec bwrap --unshare-all --die-with-parent --new-session \
+  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+  --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
+  /usr/bin/python3
+```
 
 ## Architecture
+
+See [MODULES.md](MODULES.md) for the dependency graphs, contracts and
+threads. In short:
 
 ```
 cgtp (thin executable)
  └─ libcgtp_module.so   loader and module ABI (libltdl)
      └─ cgtp_app.so     controller, loaded at runtime
-         ├─ cgtp_tui.so                       ncurses UI, Markdown, highlighting
-         ├─ cgtp_provider_anthropic.so        loaded by name from `provider=`
-         └─ libcgtp_{api,config,conversation,message,storage,stream}.so
+         ├─ cgtp_tui.so | cgtp_tui_x11.so     front end, by `frontend=`
+         ├─ cgtp_provider_<name>.so           by `provider=`
+         ├─ cgtp_clip_x11.so                  optional X11 selection owner
+         └─ libcgtp_{api,config,conversation,message,storage,stream,tools,...}.so
 ```
 
 - `src/` core libraries, `tui/` terminal UI, `providers/` provider ABI and the
@@ -148,14 +275,26 @@ cgtp (thin executable)
 
 ## Tests
 
-`meson test -C build` runs: rendering and input editing, message JSON
-round-trips, SSE parsing with every chunking of a sample stream, the queue,
-the provider interface, the request worker, configuration parsing, SQLite
-persistence with forced transaction rollback, and the dynamic-linking check.
-Run them under `/opt/valgrind` if available; they are clean.
+`meson test -C build` runs: rendering, block splitting and input editing,
+message JSON round-trips, SSE parsing with every chunking of a sample
+stream, the queue, the provider interface, the request worker and its tool
+loop with approval, configuration parsing, SQLite persistence with forced
+transaction rollback, schema migration, per-chat model and draft, block
+edits, child processes (environment filter, limits, timeout), the MCP client
+against a fake server, the sandbox verifier against real escape attempts
+(liars, symlinks, loose permissions, a jail that can read `$HOME`; the
+accepting cases need bubblewrap), the X11 clipboard read back by `xclip`
+under Xvfb, and the dynamic-linking check. Run them under `/opt/valgrind` if
+available; they are clean.
+
+`tools/mock-anthropic.py` is a local stand-in for the API for manual smoke
+tests.
 
 ## Security notes
 
 Model output is stripped of control characters before it reaches the
-terminal, so replies cannot inject escape sequences. API keys are only taken
-from the environment or the config file and are never logged.
+terminal, so replies cannot inject escape sequences. The review window also
+replaces bidirectional override characters, so code cannot look different
+from what runs. API keys are only taken from the environment or the config
+file, never logged, and passed to child processes only where needed (the
+Brave key to its server). See "Tools" for the sandbox rules.
