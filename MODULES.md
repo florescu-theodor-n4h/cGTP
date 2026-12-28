@@ -126,6 +126,7 @@ directly from application code.
 | --- | --- | --- |
 | UI (main) | app, front end, storage | API event queue, `cgtp_api_answer` |
 | API worker | provider `send`, tool calls, MCP server I/O | event queue (text, notices, tool calls, approvals) |
+| web server | BittyHTTP ticks and request handlers (`frontend=web`) | one mutex shared with the UI thread, never held while writing to a socket |
 | fleet workers | one API worker and provider instance per `/fleet` task | their own event queues, drained by the UI thread |
 | X11 clipboard watch | answers selection requests | its own display connection, a mutex |
 | console pump | moves process output into buffers and pipes | a mutex shared with tool calls |

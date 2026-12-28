@@ -86,6 +86,23 @@ def main():
 
             long_text = "x " * 3000
             assert post(base, token, a="draft", text=long_text)["ok"]
+
+            # A client that asks for megabytes and never reads must be dropped
+            # after a few seconds, not hold the server forever.
+            for _ in range(4):
+                assert post(base, token, a="submit", text="z" * 30000)["ok"]
+                wait_for(base, token, lambda s: not s["busy"])
+            stalled = socket.socket()
+            stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+            stalled.connect(("127.0.0.1", web_port))
+            stalled.sendall((f"GET /state?t={token}&v=0 HTTP/1.1\r\n\r\n" * 1000).encode())
+            time.sleep(2)
+            started = time.time()
+            with urllib.request.urlopen(f"{base}/state?t={token}&v=0", timeout=15) as reply:
+                assert json.load(reply)["messages"]
+            assert time.time() - started < 12
+            stalled.close()
+
             assert post(base, token, a="quit")["ok"]
             assert app.wait(timeout=10) == 0
         finally:

@@ -4,9 +4,13 @@
  * A web front end in the TempleOS style (frontend=web), served by BittyHTTP
  * on the loopback interface only. Every request must carry a random token
  * that is printed once at startup, so other local users and web pages
- * cannot drive the chat. Everything runs on the UI thread: poll() ticks the
- * server, and requests from the browser become the same events the other
- * front ends produce. Model text reaches the page only as text content.
+ * cannot drive the chat. The server runs on its own C11 thread and shares
+ * state with the UI thread through one mutex; the lock is never held while
+ * writing to a socket, and a client that stops reading is dropped after a
+ * few seconds, so a stalled browser can neither block the UI nor the other
+ * connections for long. Requests from the browser become the same events
+ * the other front ends produce. Model text reaches the page only as text
+ * content.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +34,14 @@ struct cgtp_tui {
 	struct WebServerInstance *server;
 	char token[TOKEN_BYTES * 2 + 1];
 
+	/* Everything below `lock` is shared with the server thread. */
+	mtx_t lock;
+	cnd_t wake;
+	int sync_ready;
+	thrd_t thread;
+	int thread_started;
+	int stop;
+
 	struct message *msgs;
 	size_t nmsgs, cap;
 	cgtp_buf convs; /* JSON array */
@@ -45,6 +57,10 @@ struct cgtp_tui {
 	cgtp_ui_event_type pending;
 	int64_t pending_id;
 	char *event_text;
+
+	/* UI thread only: what the last poll() and get_draft() returned. */
+	char *ui_text;
+	char *ui_draft;
 };
 
 /* The server callbacks carry no user data; there is one server per process. */
@@ -204,6 +220,7 @@ static int token_ok(const cgtp_tui *tui, const char *given)
 	return diff == 0;
 }
 
+/* Called with the lock held. */
 static void request(cgtp_tui *tui, cgtp_ui_event_type type, int64_t id, const char *text)
 {
 	free(tui->event_text);
@@ -212,9 +229,10 @@ static void request(cgtp_tui *tui, cgtp_ui_event_type type, int64_t id, const ch
 		return;
 	tui->pending = type;
 	tui->pending_id = id;
+	cnd_signal(&tui->wake);
 }
 
-/* Returns zero when the action has to be tried again. */
+/* Returns zero when the action has to be tried again. Lock held. */
 static int action(cgtp_tui *tui, const char *a, const char *text, const char *id)
 {
 	int64_t number = id ? (int64_t)strtoll(id, NULL, 10) : 0;
@@ -304,16 +322,24 @@ static void send_file(struct WebServer *web, uintptr_t id)
 	}
 	(void)WS_Header(web, "Content-Type: application/json");
 	if (id == 3) {
-		int done = action(tui, WS_POST(web, "a"), WS_POST(web, "text"), WS_POST(web, "id"));
+		int done;
 
+		mtx_lock(&tui->lock);
+		done = action(tui, WS_POST(web, "a"), WS_POST(web, "text"), WS_POST(web, "id"));
+		mtx_unlock(&tui->lock);
 		WS_WriteWholeStr(web, done ? "{\"ok\":true}" : "{\"ok\":false}");
 		return;
 	}
 	cgtp_buf_init(&out);
 	{
 		const char *v = WS_GET(web, "v");
+		cgtp_err err;
 
-		if (state(tui, v ? strtoul(v, NULL, 10) : 0, &out) == CGTP_OK && out.len)
+		mtx_lock(&tui->lock);
+		err = state(tui, v ? strtoul(v, NULL, 10) : 0, &out);
+		mtx_unlock(&tui->lock);
+		/* The write may wait on a slow client, so it happens unlocked. */
+		if (err == CGTP_OK && out.len)
 			WS_WriteWhole(web, out.data, (int)out.len);
 		else
 			WS_WriteWholeStr(web, "{}");
@@ -343,6 +369,24 @@ static int random_token(char *out)
 
 static void web_close(cgtp_tui *tui);
 
+static int server_main(void *arg)
+{
+	cgtp_tui *tui = arg;
+	struct timespec tick = { 0, 5000000L };
+
+	for (;;) {
+		int stop;
+
+		mtx_lock(&tui->lock);
+		stop = tui->stop;
+		mtx_unlock(&tui->lock);
+		if (stop)
+			return 0;
+		WS_Tick(tui->server);
+		thrd_sleep(&tick, NULL);
+	}
+}
+
 static cgtp_err web_open(const cgtp_tui_options *options, cgtp_tui **out)
 {
 	cgtp_tui *tui;
@@ -353,7 +397,13 @@ static cgtp_err web_open(const cgtp_tui_options *options, cgtp_tui **out)
 	if (!tui)
 		return CGTP_ERR_NOMEM;
 	tui->server = calloc(1, sizeof *tui->server);
-	if (!tui->server || !random_token(tui->token)) {
+	if (mtx_init(&tui->lock, mtx_plain) == thrd_success) {
+		if (cnd_init(&tui->wake) == thrd_success)
+			tui->sync_ready = 1;
+		else
+			mtx_destroy(&tui->lock);
+	}
+	if (!tui->server || !tui->sync_ready || !random_token(tui->token)) {
 		web_close(tui);
 		return CGTP_ERR_IO;
 	}
@@ -367,6 +417,11 @@ static cgtp_err web_open(const cgtp_tui_options *options, cgtp_tui **out)
 		web_close(tui);
 		return CGTP_ERR_IO;
 	}
+	if (thrd_create(&tui->thread, server_main, tui) != thrd_success) {
+		web_close(tui);
+		return CGTP_ERR_INTERNAL;
+	}
+	tui->thread_started = 1;
 	printf("cgtp web interface: http://127.0.0.1:%d/?t=%s\n", port, tui->token);
 	fflush(stdout);
 	*out = tui;
@@ -386,8 +441,18 @@ static void web_close(cgtp_tui *tui)
 {
 	if (!tui)
 		return;
+	if (tui->thread_started) {
+		mtx_lock(&tui->lock);
+		tui->stop = 1;
+		mtx_unlock(&tui->lock);
+		thrd_join(tui->thread, NULL);
+	}
 	if (tui->server && instance == tui)
 		WS_Shutdown(tui->server);
+	if (tui->sync_ready) {
+		cnd_destroy(&tui->wake);
+		mtx_destroy(&tui->lock);
+	}
 	free(tui->server);
 	free_messages(tui);
 	free(tui->msgs);
@@ -398,39 +463,55 @@ static void web_close(cgtp_tui *tui)
 	free(tui->approval);
 	free(tui->search);
 	free(tui->event_text);
+	free(tui->ui_text);
+	free(tui->ui_draft);
 	free(tui);
 	instance = NULL;
 }
 
 static int web_poll(cgtp_tui *tui, int timeout_ms, cgtp_ui_event *ev)
 {
-	struct timespec tick = { 0, 5000000L };
-	int waited = 0;
-
 	memset(ev, 0, sizeof *ev);
-	for (;;) {
-		WS_Tick(tui->server);
-		if (tui->pending != CGTP_UI_EV_NONE || waited >= timeout_ms)
-			break;
-		thrd_sleep(&tick, NULL);
-		waited += 5;
+	mtx_lock(&tui->lock);
+	if (tui->pending == CGTP_UI_EV_NONE && timeout_ms > 0) {
+		struct timespec until;
+
+		if (timespec_get(&until, TIME_UTC)) {
+			until.tv_sec += timeout_ms / 1000;
+			until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+			if (until.tv_nsec >= 1000000000L) {
+				until.tv_sec++;
+				until.tv_nsec -= 1000000000L;
+			}
+			(void)cnd_timedwait(&tui->wake, &tui->lock, &until);
+		}
 	}
-	if (tui->pending == CGTP_UI_EV_NONE)
+	if (tui->pending == CGTP_UI_EV_NONE) {
+		mtx_unlock(&tui->lock);
 		return 0;
+	}
 	ev->type = tui->pending;
 	ev->id = tui->pending_id;
-	ev->text = tui->event_text;
+	/* The server thread may replace its copy at once; the UI keeps this one. */
+	free(tui->ui_text);
+	tui->ui_text = tui->event_text;
+	tui->event_text = NULL;
+	ev->text = tui->ui_text;
 	tui->pending = CGTP_UI_EV_NONE;
+	mtx_unlock(&tui->lock);
 	return 1;
 }
 
 static void web_clear_messages(cgtp_tui *tui)
 {
+	mtx_lock(&tui->lock);
 	free_messages(tui);
 	changed(tui);
+	mtx_unlock(&tui->lock);
 }
 
-static cgtp_err web_append_to_last(cgtp_tui *tui, const char *text, size_t len)
+/* Lock held. */
+static cgtp_err append_last(cgtp_tui *tui, const char *text, size_t len)
 {
 	if (tui->nmsgs == 0)
 		return CGTP_ERR_INVALID;
@@ -438,39 +519,62 @@ static cgtp_err web_append_to_last(cgtp_tui *tui, const char *text, size_t len)
 	return cgtp_buf_append(&tui->msgs[tui->nmsgs - 1].text, text, len);
 }
 
+static cgtp_err web_append_to_last(cgtp_tui *tui, const char *text, size_t len)
+{
+	cgtp_err err;
+
+	mtx_lock(&tui->lock);
+	err = append_last(tui, text, len);
+	mtx_unlock(&tui->lock);
+	return err;
+}
+
 static cgtp_err web_add_message(cgtp_tui *tui, cgtp_ui_role role, const char *text, size_t len,
                                 time_t when)
 {
+	cgtp_err err = CGTP_OK;
+
 	(void)when;
+	mtx_lock(&tui->lock);
 	if (tui->nmsgs == tui->cap) {
 		size_t cap = tui->cap ? tui->cap * 2 : 16;
 		struct message *m = realloc(tui->msgs, cap * sizeof *m);
 
-		if (!m)
+		if (!m) {
+			mtx_unlock(&tui->lock);
 			return CGTP_ERR_NOMEM;
+		}
 		tui->msgs = m;
 		tui->cap = cap;
 	}
 	tui->msgs[tui->nmsgs].role = role;
 	cgtp_buf_init(&tui->msgs[tui->nmsgs].text);
 	tui->nmsgs++;
-	return web_append_to_last(tui, text, len);
+	err = append_last(tui, text, len);
+	mtx_unlock(&tui->lock);
+	return err;
 }
 
 static void web_set_notice(cgtp_tui *tui, const char *message)
 {
+	mtx_lock(&tui->lock);
 	replace(tui, &tui->notice, message);
+	mtx_unlock(&tui->lock);
 }
 
 static void web_set_status(cgtp_tui *tui, const char *text)
 {
+	mtx_lock(&tui->lock);
 	replace(tui, &tui->status, text);
+	mtx_unlock(&tui->lock);
 }
 
 static void web_set_busy(cgtp_tui *tui, int busy)
 {
+	mtx_lock(&tui->lock);
 	tui->busy = busy;
 	changed(tui);
+	mtx_unlock(&tui->lock);
 }
 
 static cgtp_err web_set_conversations(cgtp_tui *tui, const cgtp_ui_conv *list, size_t count,
@@ -479,6 +583,7 @@ static cgtp_err web_set_conversations(cgtp_tui *tui, const cgtp_ui_conv *list, s
 	cgtp_err err = CGTP_OK;
 	size_t i;
 
+	mtx_lock(&tui->lock);
 	cgtp_buf_reset(&tui->convs);
 	for (i = 0; err == CGTP_OK && i < count; i++) {
 		char head[96];
@@ -493,12 +598,15 @@ static cgtp_err web_set_conversations(cgtp_tui *tui, const cgtp_ui_conv *list, s
 			err = cgtp_buf_append_str(&tui->convs, "}");
 	}
 	changed(tui);
+	mtx_unlock(&tui->lock);
 	return err;
 }
 
 static void web_redraw(cgtp_tui *tui)
 {
+	mtx_lock(&tui->lock);
 	changed(tui);
+	mtx_unlock(&tui->lock);
 }
 
 static cgtp_err web_ask_approval(cgtp_tui *tui, const char *title, const char *body)
@@ -513,23 +621,40 @@ static cgtp_err web_ask_approval(cgtp_tui *tui, const char *title, const char *b
 			return CGTP_ERR_NOMEM;
 		snprintf(text, size, "%s\n\n%s", title ? title : "", body);
 	}
+	mtx_lock(&tui->lock);
 	free(tui->approval);
 	tui->approval = text;
 	changed(tui);
+	mtx_unlock(&tui->lock);
 	return CGTP_OK;
 }
 
+/* A copy: the server thread may replace the draft at any time. */
 static const char *web_get_draft(cgtp_tui *tui)
 {
-	return tui->draft.data ? tui->draft.data : "";
+	char *copy;
+
+	mtx_lock(&tui->lock);
+	copy = dup_string(tui->draft.data ? tui->draft.data : "");
+	mtx_unlock(&tui->lock);
+	if (copy) {
+		free(tui->ui_draft);
+		tui->ui_draft = copy;
+	}
+	return tui->ui_draft ? tui->ui_draft : "";
 }
 
 static cgtp_err web_set_draft(cgtp_tui *tui, const char *text)
 {
+	cgtp_err err;
+
+	mtx_lock(&tui->lock);
 	cgtp_buf_reset(&tui->draft);
 	tui->draft_set++;
 	changed(tui);
-	return cgtp_buf_append_str(&tui->draft, text ? text : "");
+	err = cgtp_buf_append_str(&tui->draft, text ? text : "");
+	mtx_unlock(&tui->lock);
+	return err;
 }
 
 static void web_get_view(cgtp_tui *tui, cgtp_ui_view *view)
@@ -559,14 +684,21 @@ static void web_alert(cgtp_tui *tui, int level, const char *sound, const char *t
 
 static void web_set_search(cgtp_tui *tui, const char *pattern)
 {
+	mtx_lock(&tui->lock);
 	replace(tui, &tui->search, pattern ? pattern : "");
+	mtx_unlock(&tui->lock);
 }
 
 static cgtp_err web_insert_input(cgtp_tui *tui, const char *text)
 {
+	cgtp_err err;
+
+	mtx_lock(&tui->lock);
 	tui->draft_set++;
 	changed(tui);
-	return cgtp_buf_append_str(&tui->draft, text);
+	err = cgtp_buf_append_str(&tui->draft, text);
+	mtx_unlock(&tui->lock);
+	return err;
 }
 
 static const cgtp_tui_iface web_iface = {

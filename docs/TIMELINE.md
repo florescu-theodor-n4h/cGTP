@@ -132,8 +132,7 @@ what was actually run.
 
 - Linux only has been exercised; Windows/macOS need a C11 threads shim check.
 - New stage 2 messages are not yet in the translation catalogs.
-- Docker build roots are untested. The web server writes synchronously, so a
-  stalled browser on this machine can stall the program.
+- Docker build roots are untested.
 - The system prompt is configuration-only (no in-app editor).
 - Token usage is displayed but there is no context window management; very
   long conversations are sent in full and the API error is shown if too large.
