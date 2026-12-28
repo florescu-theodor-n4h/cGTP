@@ -103,6 +103,19 @@ what was actually run.
   logging stand-in); the new tests are clean under valgrind; release build
   without warnings.
 
+## Phase 9: Stage 2 (2026-12-28)
+
+- Fixed the X11 window quitting on window manager pings.
+- Search patterns with live highlighting, selector commands, cost and
+  runaway limits, activity view, pins, `@file` and `@paste` inclusion, lazy
+  MCP start, mouse and prompt menu (schema 5, provider and front end
+  interface 4).
+- `/ide` tools (builds only in a bubblewrap root) ordered by a C11
+  dependency graph, project index, `/fleet` workers with exclusive scopes,
+  and a BittyHTTP web front end on the loopback interface.
+- Verified: 15 test suites, including real containment and an end to end
+  `/ide` and `/fleet` run against a scripted local API.
+
 ## Decisions worth remembering
 
 - Data lives in `~/.cgtp.conf` and `~/.cgtp.db`: creating directories needs
@@ -118,6 +131,9 @@ what was actually run.
 ## Known limits and next steps
 
 - Linux only has been exercised; Windows/macOS need a C11 threads shim check.
+- New stage 2 messages are not yet in the translation catalogs.
+- Docker build roots are untested. The web server writes synchronously, so a
+  stalled browser on this machine can stall the program.
 - The system prompt is configuration-only (no in-app editor).
 - Token usage is displayed but there is no context window management; very
   long conversations are sent in full and the API error is shown if too large.

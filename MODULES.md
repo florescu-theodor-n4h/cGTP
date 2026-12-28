@@ -43,6 +43,16 @@ cgtp_tools_gpio (module) ────> libcgtp_sandbox, libcgtp_process   [optio
 cgtp_tools_console (module) ─> libcgtp_sandbox, libcgtp_process   [optional]
 cgtp_tools_git (module) ─────> libcgtp_sandbox, libcgtp_process   [optional]
 cgtp_tools_ml (module) ──────> libcgtp_mlcore, libcgtp_sandbox    [optional]
+cgtp_tools_ide (module) ─────> libcgtp_expand, libcgtp_depgraph,
+                               libcgtp_sandbox, libcgtp_process   [/ide]
+cgtp_tools_index (module) ───> libcgtp_expand, libcgtp_match,
+                               libcgtp_process                    [/ide]
+cgtp_tui_web (module) ───────> libbittyhttp (subproject)          [optional]
+
+cgtp_app also links libcgtp_match, libcgtp_usage and libcgtp_expand
+(which holds project.c and uses libcgtp_sandbox); libcgtp_api links
+libcgtp_usage for spending limits; the terminal and X11 front ends link
+libcgtp_match for highlighting.
 ```
 
 Every library and module also links `libcgtp_module` for `cgtp_strerror`
@@ -57,10 +67,10 @@ use:
 
 | Module | Loaded when | Interface (header) |
 | --- | --- | --- |
-| `cgtp_tui` or `cgtp_tui_x11` | always, by `frontend=` | `tui/tui.h` |
-| `cgtp_provider_<name>` | always, by `provider=` | `providers/provider.h` |
+| `cgtp_tui`, `cgtp_tui_x11` or `cgtp_tui_web` | always, by `frontend=` | `tui/tui.h` (version 4) |
+| `cgtp_provider_<name>` | always, by `provider=` | `providers/provider.h` (version 4) |
 | `cgtp_clip_x11` | `clipboard=x11`, or `auto` with `$DISPLAY`, terminal UI only | `tui/clipsink.h` |
-| `cgtp_tools_<name>` | listed in `tool_modules=` | `src/toolhost.h` (toolset) |
+| `cgtp_tools_<name>` | listed in `tool_modules=`; `ide` and `index` on `/ide on` | `src/toolhost.h` (toolset) |
 | `cgtp_pictures` | the Pictures button of the X11 front end | `tui/pictures.h` |
 
 The app passes the clipboard interface to the terminal UI in
@@ -105,7 +115,7 @@ arming and the rate limit to all of them alike (`gpio_internal.h`).
 ## Platform layer
 
 Only `libcgtp_process` and `libcgtp_sandbox` compile against POSIX
-(`-D_XOPEN_SOURCE=700`). The X11 modules use Xlib's own threading. All other
+(`-D_XOPEN_SOURCE=700`), plus the BittyHTTP sockets subproject. The X11 modules use Xlib's own threading. All other
 code stays ISO C with C11 threads. If you need a new OS facility, add it to
 the platform layer behind a small portable function; do not call it
 directly from application code.
@@ -115,7 +125,8 @@ directly from application code.
 | Thread | Runs | Talks through |
 | --- | --- | --- |
 | UI (main) | app, front end, storage | API event queue, `cgtp_api_answer` |
-| API worker | provider `send`, tool calls, MCP server I/O | event queue (text, notices, approvals) |
+| API worker | provider `send`, tool calls, MCP server I/O | event queue (text, notices, tool calls, approvals) |
+| fleet workers | one API worker and provider instance per `/fleet` task | their own event queues, drained by the UI thread |
 | X11 clipboard watch | answers selection requests | its own display connection, a mutex |
 | console pump | moves process output into buffers and pipes | a mutex shared with tool calls |
 
