@@ -19,7 +19,8 @@ extern "C" {
 typedef struct cgtp_conversation {
 	int64_t id;       /* storage row id, 0 while not persisted */
 	char *title;
-	char *model;      /* model used most recently, may be empty */
+	char *model;      /* model of this chat, empty: the configured one */
+	char *draft;      /* unsent prompt text, may be empty */
 	time_t created;
 	time_t updated;
 	cgtp_message **messages;
@@ -33,10 +34,13 @@ CGTP_API void cgtp_conversation_free(cgtp_conversation *conv);
 
 /* Appends a message; takes ownership only on success. */
 CGTP_API cgtp_err cgtp_conversation_add(cgtp_conversation *conv, cgtp_message *msg);
+/* Removes and frees one message. */
+CGTP_API void cgtp_conversation_remove(cgtp_conversation *conv, size_t index);
 /* Removes and frees every message (metadata is kept). */
 CGTP_API void cgtp_conversation_clear(cgtp_conversation *conv);
 CGTP_API cgtp_err cgtp_conversation_set_title(cgtp_conversation *conv, const char *title);
 CGTP_API cgtp_err cgtp_conversation_set_model(cgtp_conversation *conv, const char *model);
+CGTP_API cgtp_err cgtp_conversation_set_draft(cgtp_conversation *conv, const char *draft);
 /* Derives the title from the first line of `text` unless already titled. */
 CGTP_API cgtp_err cgtp_conversation_auto_title(cgtp_conversation *conv, const char *text, size_t len);
 CGTP_API cgtp_message *cgtp_conversation_last(const cgtp_conversation *conv);

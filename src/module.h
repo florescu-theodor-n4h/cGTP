@@ -26,7 +26,8 @@ extern "C" {
 typedef enum cgtp_module_kind {
 	CGTP_MODULE_APP = 1,
 	CGTP_MODULE_TUI = 2,
-	CGTP_MODULE_PROVIDER = 3
+	CGTP_MODULE_PROVIDER = 3,
+	CGTP_MODULE_CLIPBOARD = 4
 } cgtp_module_kind;
 
 typedef struct cgtp_loader cgtp_loader;

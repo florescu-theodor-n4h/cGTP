@@ -10,18 +10,18 @@
 #include <threads.h>
 #include <time.h>
 
-#include <curl/curl.h>
-
+#include "http.h"
 #include "json.h"
 #include "provider.h"
 #include "stream.h"
+#include "turn.h"
 
 #define MAX_ERROR_BODY (256u * 1024u)
 #define MAX_BODY (32u * 1024u * 1024u)
 
 struct cgtp_provider {
 	mtx_t lock;
-	CURLM *active; /* multi handle of the request in flight, for wake-ups */
+	cgtp_http *http;
 	char *api_key;
 	char *model;
 	char *system_prompt;
@@ -31,7 +31,6 @@ struct cgtp_provider {
 };
 
 struct send_ctx {
-	CURL *easy;
 	const cgtp_provider_callbacks *callbacks;
 	cgtp_provider_result *result;
 	cgtp_sse *sse;
@@ -41,9 +40,9 @@ struct send_ctx {
 	int retry_after;
 	int got_stop;
 	int emitted_text;
-	int abort;
 	cgtp_err stream_code;
 	cgtp_err feed_error;
+	cgtp_turn *turn; /* NULL when the request offers no tools */
 };
 
 static char *dup_string(const char *s)
@@ -140,6 +139,12 @@ static cgtp_err anthropic_create(const cgtp_provider_config *config, cgtp_provid
 		free(p);
 		return CGTP_ERR_INTERNAL;
 	}
+	p->http = cgtp_http_new();
+	if (!p->http) {
+		mtx_destroy(&p->lock);
+		free(p);
+		return CGTP_ERR_NOMEM;
+	}
 	p->max_tokens = config->max_tokens;
 	p->streaming = config->streaming;
 	p->model = dup_string(config->model && *config->model ? config->model : CGTP_ANTHROPIC_DEFAULT_MODEL);
@@ -149,6 +154,7 @@ static cgtp_err anthropic_create(const cgtp_provider_config *config, cgtp_provid
 	                   dup_string(config->system_prompt) : NULL;
 	if (!p->model || !p->base_url || (config->system_prompt && *config->system_prompt && !p->system_prompt)) {
 		provider_free_strings(p);
+		cgtp_http_free(p->http);
 		mtx_destroy(&p->lock);
 		free(p);
 		return CGTP_ERR_NOMEM;
@@ -157,6 +163,7 @@ static cgtp_err anthropic_create(const cgtp_provider_config *config, cgtp_provid
 		err = anthropic_set_api_key(p, config->api_key);
 		if (err != CGTP_OK) {
 			provider_free_strings(p);
+			cgtp_http_free(p->http);
 			mtx_destroy(&p->lock);
 			free(p);
 			return err;
@@ -171,6 +178,7 @@ static void anthropic_destroy(cgtp_provider *p)
 	if (!p)
 		return;
 	provider_free_strings(p);
+	cgtp_http_free(p->http);
 	mtx_destroy(&p->lock);
 	free(p);
 }
@@ -182,10 +190,7 @@ static void anthropic_destroy(cgtp_provider *p)
  */
 static void anthropic_cancel(cgtp_provider *p)
 {
-	mtx_lock(&p->lock);
-	if (p->active)
-		curl_multi_wakeup(p->active);
-	mtx_unlock(&p->lock);
+	cgtp_http_wake(p->http);
 }
 
 static int is_cancelled(const cgtp_provider_callbacks *callbacks)
@@ -219,12 +224,34 @@ static cgtp_err build_body(const char *model, int max_tokens, int streaming, con
 		if (err == CGTP_OK)
 			err = cgtp_json_write_string(out, system, strlen(system));
 	}
+	if (err == CGTP_OK && req->tool_count > 0) {
+		err = cgtp_buf_append_str(out, ",\"tools\":[");
+		for (i = 0; err == CGTP_OK && i < req->tool_count; i++) {
+			const cgtp_tool_def *t = &req->tools[i];
+
+			err = cgtp_buf_append_str(out, i ? ",{\"name\":" : "{\"name\":");
+			if (err == CGTP_OK)
+				err = cgtp_json_write_string(out, t->name, strlen(t->name));
+			if (err == CGTP_OK)
+				err = cgtp_buf_append_str(out, ",\"description\":");
+			if (err == CGTP_OK)
+				err = cgtp_json_write_string(out, t->description, strlen(t->description));
+			if (err == CGTP_OK)
+				err = cgtp_buf_append_str(out, ",\"input_schema\":");
+			if (err == CGTP_OK)
+				err = cgtp_buf_append_str(out, t->schema_json);
+			if (err == CGTP_OK)
+				err = cgtp_buf_append_str(out, "}");
+		}
+		if (err == CGTP_OK)
+			err = cgtp_buf_append_str(out, "]");
+	}
 	if (err == CGTP_OK)
 		err = cgtp_buf_append_str(out, ",\"messages\":[");
 	for (i = 0; err == CGTP_OK && i < req->count; i++) {
 		const cgtp_chat_message *m = &req->messages[i];
 
-		if (m->len == 0)
+		if (m->len == 0 && !m->content_json)
 			continue;
 		if (used++ > 0)
 			err = cgtp_buf_append_str(out, ",");
@@ -234,7 +261,9 @@ static cgtp_err build_body(const char *model, int max_tokens, int streaming, con
 			err = cgtp_json_write_string(out, m->role, strlen(m->role));
 		if (err == CGTP_OK)
 			err = cgtp_buf_append_str(out, ",\"content\":");
-		if (err == CGTP_OK)
+		if (err == CGTP_OK && m->content_json)
+			err = cgtp_buf_append_str(out, m->content_json);
+		else if (err == CGTP_OK)
 			err = cgtp_json_write_string(out, m->text, m->len);
 		if (err == CGTP_OK)
 			err = cgtp_buf_append_str(out, "}");
@@ -292,6 +321,18 @@ static int on_sse_event(void *userdata, const cgtp_sse_event *ev)
 	if (!type)
 		type = ev->event;
 
+	if (ctx->turn && (strcmp(type, "content_block_start") == 0 ||
+	                  strcmp(type, "content_block_delta") == 0)) {
+		cgtp_err err = strcmp(type, "content_block_start") == 0 ? cgtp_turn_start(ctx->turn, root) :
+		                                                          cgtp_turn_delta(ctx->turn, root);
+
+		if (err != CGTP_OK) {
+			set_message(res, "Could not collect the response", NULL, NULL);
+			ctx->feed_error = err;
+			cgtp_json_free(root);
+			return 1;
+		}
+	}
 	if (strcmp(type, "content_block_delta") == 0) {
 		const cgtp_json *delta = cgtp_json_get(root, "delta");
 		const char *dtype = cgtp_json_string(cgtp_json_get(delta, "type"), NULL);
@@ -326,78 +367,34 @@ static int on_sse_event(void *userdata, const cgtp_sse_event *ev)
 	return 0;
 }
 
-static size_t on_write(char *ptr, size_t size, size_t nmemb, void *userdata)
+static int on_data(void *userdata, long status, const char *ptr, size_t n)
 {
 	struct send_ctx *ctx = userdata;
-	size_t n = size * nmemb;
 
-	if (ctx->status == 0)
-		curl_easy_getinfo(ctx->easy, CURLINFO_RESPONSE_CODE, &ctx->status);
-
-	if (ctx->status >= 400 || !ctx->streaming) {
-		size_t limit = ctx->status >= 400 ? MAX_ERROR_BODY : MAX_BODY;
+	ctx->status = status;
+	if (status >= 400 || !ctx->streaming) {
+		size_t limit = status >= 400 ? MAX_ERROR_BODY : MAX_BODY;
 
 		if (ctx->body.len + n > limit) {
-			ctx->abort = 1;
 			ctx->feed_error = CGTP_ERR_PROTOCOL;
-			return 0;
+			return 1;
 		}
 		if (cgtp_buf_append(&ctx->body, ptr, n) != CGTP_OK) {
-			ctx->abort = 1;
 			ctx->feed_error = CGTP_ERR_NOMEM;
-			return 0;
+			return 1;
 		}
-		return n;
+		return 0;
 	}
 	{
 		cgtp_err err = cgtp_sse_feed(ctx->sse, ptr, n);
 
 		if (err != CGTP_OK) {
-			ctx->abort = 1;
 			if (ctx->feed_error == CGTP_OK)
 				ctx->feed_error = err == CGTP_ERR_CANCELLED ? CGTP_ERR_PROTOCOL : err;
-			return 0;
+			return 1;
 		}
 	}
-	return n;
-}
-
-static int header_is(const char *line, size_t n, const char *lowercase_name)
-{
-	size_t len = strlen(lowercase_name);
-	size_t i;
-
-	if (n <= len || line[len] != ':')
-		return 0;
-	for (i = 0; i < len; i++) {
-		if (tolower((unsigned char)line[i]) != lowercase_name[i])
-			return 0;
-	}
-	return 1;
-}
-
-static size_t on_header(char *buffer, size_t size, size_t nitems, void *userdata)
-{
-	struct send_ctx *ctx = userdata;
-	size_t n = size * nitems;
-
-	if (header_is(buffer, n, "retry-after")) {
-		char tmp[32];
-		size_t start = 12;
-		size_t len;
-		char *end;
-		long secs;
-
-		while (start < n && isspace((unsigned char)buffer[start]))
-			start++;
-		len = n - start < sizeof tmp - 1 ? n - start : sizeof tmp - 1;
-		memcpy(tmp, buffer + start, len);
-		tmp[len] = '\0';
-		secs = strtol(tmp, &end, 10);
-		if (end != tmp && secs > 0 && secs < 86400)
-			ctx->retry_after = (int)secs;
-	}
-	return n;
+	return 0;
 }
 
 static void describe_http_error(struct send_ctx *ctx, cgtp_provider_result *res)
@@ -469,6 +466,16 @@ static void parse_plain_response(struct send_ctx *ctx, cgtp_provider_result *res
 		}
 	}
 	copy_stop_reason(res, cgtp_json_get(root, "stop_reason"));
+	if (ctx->turn && strcmp(res->stop_reason, "tool_use") == 0) {
+		cgtp_buf turn;
+
+		cgtp_buf_init(&turn);
+		if (cgtp_json_write(&turn, content) == CGTP_OK)
+			ctx->callbacks->on_tool_turn(ctx->callbacks->userdata, turn.data, turn.len);
+		else
+			res->code = CGTP_ERR_NOMEM;
+		cgtp_buf_free(&turn);
+	}
 	res->input_tokens = (long)cgtp_json_number(cgtp_json_get(cgtp_json_get(root, "usage"), "input_tokens"));
 	res->output_tokens = (long)cgtp_json_number(cgtp_json_get(cgtp_json_get(root, "usage"), "output_tokens"));
 	cgtp_json_free(root);
@@ -485,21 +492,16 @@ static void sleep_cancellable(const cgtp_provider_callbacks *callbacks, int seco
 
 /* One HTTP exchange. Fills `res`; returns res->code. */
 static cgtp_err attempt_once(cgtp_provider *p, const char *url, const char *api_key,
-                             const cgtp_buf *body, int streaming,
+                             const cgtp_buf *body, int streaming, int with_tools,
                              const cgtp_provider_callbacks *callbacks,
                              cgtp_provider_result *res, int *emitted_text)
 {
 	struct send_ctx ctx;
-	char errbuf[CURL_ERROR_SIZE];
-	struct curl_slist *headers = NULL;
-	char header[512];
-	CURL *easy = NULL;
-	CURLM *multi = NULL;
-	CURLMcode mc = CURLM_OK;
-	CURLcode rc = CURLE_OK;
-	int found = 0;
-	int cancelled = 0;
-	int running = 1;
+	char key_header[512];
+	char version_header[64];
+	const char *headers[5];
+	cgtp_http_response response;
+	cgtp_err err;
 
 	memset(&ctx, 0, sizeof ctx);
 	memset(res, 0, sizeof *res);
@@ -507,94 +509,41 @@ static cgtp_err attempt_once(cgtp_provider *p, const char *url, const char *api_
 	ctx.callbacks = callbacks;
 	ctx.result = res;
 	ctx.streaming = streaming;
-	errbuf[0] = '\0';
-
-	if (streaming) {
-		ctx.sse = cgtp_sse_new(on_sse_event, &ctx);
-		if (!ctx.sse) {
+	if (with_tools) {
+		ctx.turn = calloc(1, sizeof *ctx.turn);
+		if (!ctx.turn) {
 			res->code = CGTP_ERR_NOMEM;
 			set_message(res, "Out of memory", NULL, NULL);
 			return res->code;
 		}
 	}
 
-	easy = curl_easy_init();
-	multi = curl_multi_init();
-	if (!easy || !multi) {
-		res->code = CGTP_ERR_NETWORK;
-		set_message(res, "Could not initialise the HTTP client", NULL, NULL);
-		goto out;
-	}
-	ctx.easy = easy;
-
-	snprintf(header, sizeof header, "x-api-key: %s", api_key);
-	headers = curl_slist_append(headers, header);
-	snprintf(header, sizeof header, "anthropic-version: %s", CGTP_ANTHROPIC_VERSION);
-	headers = curl_slist_append(headers, header);
-	headers = curl_slist_append(headers, "content-type: application/json");
-	headers = curl_slist_append(headers, streaming ? "accept: text/event-stream" : "accept: application/json");
-	if (!headers) {
-		res->code = CGTP_ERR_NOMEM;
-		set_message(res, "Out of memory", NULL, NULL);
-		goto out;
-	}
-
-	curl_easy_setopt(easy, CURLOPT_URL, url);
-	curl_easy_setopt(easy, CURLOPT_POST, 1L);
-	curl_easy_setopt(easy, CURLOPT_POSTFIELDS, body->data);
-	curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body->len);
-	curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
-	curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, on_write);
-	curl_easy_setopt(easy, CURLOPT_WRITEDATA, &ctx);
-	curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, on_header);
-	curl_easy_setopt(easy, CURLOPT_HEADERDATA, &ctx);
-	curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
-	curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-	curl_easy_setopt(easy, CURLOPT_USERAGENT, "cgtp/0.1");
-	curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, 30L);
-	curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
-	curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, 120L);
-	curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
-	curl_multi_add_handle(multi, easy);
-	mtx_lock(&p->lock);
-	p->active = multi;
-	mtx_unlock(&p->lock);
-
-	while (running) {
-		mc = curl_multi_perform(multi, &running);
-		if (mc != CURLM_OK || ctx.abort)
-			break;
-		if (is_cancelled(callbacks)) {
-			cancelled = 1;
-			break;
-		}
-		if (running) {
-			mc = curl_multi_poll(multi, NULL, 0, 100, NULL);
-			if (mc != CURLM_OK)
-				break;
+	if (streaming) {
+		ctx.sse = cgtp_sse_new(on_sse_event, &ctx);
+		if (!ctx.sse) {
+			free(ctx.turn);
+			res->code = CGTP_ERR_NOMEM;
+			set_message(res, "Out of memory", NULL, NULL);
+			return res->code;
 		}
 	}
-	if (!cancelled && is_cancelled(callbacks))
-		cancelled = 1;
 
-	{
-		int pending;
-		CURLMsg *msg;
-
-		while ((msg = curl_multi_info_read(multi, &pending)) != NULL) {
-			if (msg->msg == CURLMSG_DONE && msg->easy_handle == easy) {
-				rc = msg->data.result;
-				found = 1;
-			}
-		}
-	}
-	if (ctx.status == 0)
-		curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &ctx.status);
-	res->http_status = (int)ctx.status;
-	res->retry_after = ctx.retry_after;
+	snprintf(key_header, sizeof key_header, "x-api-key: %s", api_key);
+	snprintf(version_header, sizeof version_header, "anthropic-version: %s", CGTP_ANTHROPIC_VERSION);
+	headers[0] = key_header;
+	headers[1] = version_header;
+	headers[2] = "content-type: application/json";
+	headers[3] = streaming ? "accept: text/event-stream" : "accept: application/json";
+	headers[4] = NULL;
+	err = cgtp_http_post(p->http, url, headers, body->data, body->len, on_data, &ctx,
+	                     callbacks->is_cancelled, callbacks->userdata, &response);
+	memset(key_header, 0, sizeof key_header);
+	ctx.status = response.status;
+	res->http_status = (int)response.status;
+	res->retry_after = response.retry_after;
 	*emitted_text = ctx.emitted_text;
 
-	if (cancelled) {
+	if (err == CGTP_ERR_CANCELLED) {
 		res->code = CGTP_ERR_CANCELLED;
 		set_message(res, "Generation stopped", NULL, NULL);
 	} else if (ctx.stream_code != CGTP_OK) {
@@ -605,36 +554,35 @@ static cgtp_err attempt_once(cgtp_provider *p, const char *url, const char *api_
 			set_message(res, "Malformed or oversized response received from the server", NULL, NULL);
 	} else if (ctx.status >= 400) {
 		describe_http_error(&ctx, res);
-	} else if (mc != CURLM_OK || !found || rc != CURLE_OK) {
-		const char *why = errbuf[0] ? errbuf : (rc != CURLE_OK ? curl_easy_strerror(rc) :
-		                                        curl_multi_strerror(mc));
-
-		res->code = CGTP_ERR_NETWORK;
+	} else if (err != CGTP_OK) {
+		res->code = err;
 		snprintf(res->message, sizeof res->message, "%s: %s",
-		         ctx.emitted_text ? "Connection interrupted" : "Network error", why);
+		         ctx.emitted_text ? "Connection interrupted" : "Network error", response.error);
 	} else if (streaming) {
 		if (!ctx.got_stop) {
 			res->code = CGTP_ERR_NETWORK;
 			set_message(res, "Connection interrupted: the stream ended before the response was complete",
 			            NULL, NULL);
+		} else if (ctx.turn && strcmp(res->stop_reason, "tool_use") == 0) {
+			cgtp_buf turn;
+
+			cgtp_buf_init(&turn);
+			res->code = cgtp_turn_write(ctx.turn, &turn);
+			if (res->code == CGTP_OK)
+				callbacks->on_tool_turn(callbacks->userdata, turn.data, turn.len);
+			else
+				set_message(res, "Malformed tool request received from the server", NULL, NULL);
+			cgtp_buf_free(&turn);
 		}
 	} else {
 		parse_plain_response(&ctx, res);
 	}
 	*emitted_text = ctx.emitted_text;
 
-out:
-	mtx_lock(&p->lock);
-	p->active = NULL;
-	mtx_unlock(&p->lock);
-	if (multi && easy)
-		curl_multi_remove_handle(multi, easy);
-	if (easy)
-		curl_easy_cleanup(easy);
-	if (multi)
-		curl_multi_cleanup(multi);
-	curl_slist_free_all(headers);
 	cgtp_sse_free(ctx.sse);
+	if (ctx.turn)
+		cgtp_turn_free(ctx.turn);
+	free(ctx.turn);
 	cgtp_buf_free(&ctx.body);
 	return res->code;
 }
@@ -692,7 +640,8 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 			set_message(res, "Generation stopped", NULL, NULL);
 			break;
 		}
-		err = attempt_once(p, url, api_key, &body, streaming, callbacks, res, &emitted);
+		err = attempt_once(p, url, api_key, &body, streaming,
+		                   req->tool_count > 0 && callbacks->on_tool_turn != NULL, callbacks, res, &emitted);
 		if (err == CGTP_ERR_RATE_LIMIT && !emitted && attempt < CGTP_ANTHROPIC_MAX_RETRIES) {
 			int wait = res->retry_after > 0 ? (res->retry_after > 30 ? 30 : res->retry_after) : 2 << attempt;
 			char notice[160];
@@ -729,12 +678,12 @@ out:
 static cgtp_err anthropic_init(cgtp_loader *host)
 {
 	(void)host;
-	return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK ? CGTP_OK : CGTP_ERR_MODULE;
+	return cgtp_http_global_init();
 }
 
 static void anthropic_shutdown(void)
 {
-	curl_global_cleanup();
+	cgtp_http_global_cleanup();
 }
 
 static const cgtp_provider_iface anthropic_iface = {
@@ -744,7 +693,8 @@ static const cgtp_provider_iface anthropic_iface = {
 	anthropic_set_api_key,
 	anthropic_set_model,
 	anthropic_send,
-	anthropic_cancel
+	anthropic_cancel,
+	1
 };
 
 static const cgtp_module_info anthropic_info = {

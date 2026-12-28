@@ -44,6 +44,9 @@ typedef enum cgtp_err {
 	CGTP_ERR_INTERNAL     /* bug */
 } cgtp_err;
 
+/* Long running operations poll this and stop once it returns non-zero. */
+typedef int (*cgtp_cancel_fn)(void *userdata);
+
 /* Returns a static, human readable description of an error code. */
 CGTP_API const char *cgtp_strerror(cgtp_err err);
 

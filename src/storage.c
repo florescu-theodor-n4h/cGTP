@@ -99,7 +99,9 @@ static cgtp_err migrate(cgtp_storage *st)
 	err = tx_begin(st);
 	if (err != CGTP_OK)
 		return err;
-	err = exec(st, schema_sql);
+	err = version < 1 ? exec(st, schema_sql) : CGTP_OK;
+	if (err == CGTP_OK && version < 2)
+		err = exec(st, "ALTER TABLE conversations ADD COLUMN draft TEXT NOT NULL DEFAULT ''");
 	if (err == CGTP_OK) {
 		char pragma[64];
 
@@ -227,14 +229,15 @@ cgtp_err cgtp_storage_save(cgtp_storage *st, cgtp_conversation *conv)
 
 	conv_id = conv->id;
 	if (conv_id == 0) {
-		err = prepare(st, "INSERT INTO conversations (title, model, created_at, updated_at) VALUES (?,?,?,?)",
-		              &stmt);
+		err = prepare(st, "INSERT INTO conversations (title, model, created_at, updated_at, draft)"
+		                  " VALUES (?,?,?,?,?)", &stmt);
 		if (err != CGTP_OK)
 			goto rollback;
 		sqlite3_bind_text(stmt, 1, conv->title, -1, SQLITE_STATIC);
 		sqlite3_bind_text(stmt, 2, conv->model ? conv->model : "", -1, SQLITE_STATIC);
 		sqlite3_bind_int64(stmt, 3, (sqlite3_int64)conv->created);
 		sqlite3_bind_int64(stmt, 4, (sqlite3_int64)conv->updated);
+		sqlite3_bind_text(stmt, 5, conv->draft ? conv->draft : "", -1, SQLITE_STATIC);
 		err = step_done(st, stmt, "inserting conversation");
 		sqlite3_finalize(stmt);
 		stmt = NULL;
@@ -242,13 +245,15 @@ cgtp_err cgtp_storage_save(cgtp_storage *st, cgtp_conversation *conv)
 			goto rollback;
 		conv_id = sqlite3_last_insert_rowid(st->db);
 	} else {
-		err = prepare(st, "UPDATE conversations SET title=?, model=?, updated_at=? WHERE id=?", &stmt);
+		err = prepare(st, "UPDATE conversations SET title=?, model=?, updated_at=?, draft=? WHERE id=?",
+		              &stmt);
 		if (err != CGTP_OK)
 			goto rollback;
 		sqlite3_bind_text(stmt, 1, conv->title, -1, SQLITE_STATIC);
 		sqlite3_bind_text(stmt, 2, conv->model ? conv->model : "", -1, SQLITE_STATIC);
 		sqlite3_bind_int64(stmt, 3, (sqlite3_int64)conv->updated);
-		sqlite3_bind_int64(stmt, 4, (sqlite3_int64)conv_id);
+		sqlite3_bind_text(stmt, 4, conv->draft ? conv->draft : "", -1, SQLITE_STATIC);
+		sqlite3_bind_int64(stmt, 5, (sqlite3_int64)conv_id);
 		err = step_done(st, stmt, "updating conversation");
 		sqlite3_finalize(stmt);
 		stmt = NULL;
@@ -327,7 +332,8 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 	if (err != CGTP_OK)
 		return err;
 
-	err = prepare(st, "SELECT title, model, created_at, updated_at FROM conversations WHERE id=?", &stmt);
+	err = prepare(st, "SELECT title, model, created_at, updated_at, draft FROM conversations WHERE id=?",
+	              &stmt);
 	if (err != CGTP_OK)
 		goto out;
 	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
@@ -341,7 +347,8 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 		err = CGTP_ERR_NOMEM;
 		goto out;
 	}
-	if (cgtp_conversation_set_title(conv, (const char *)sqlite3_column_text(stmt, 0)) != CGTP_OK) {
+	if (cgtp_conversation_set_title(conv, (const char *)sqlite3_column_text(stmt, 0)) != CGTP_OK ||
+	    cgtp_conversation_set_draft(conv, (const char *)sqlite3_column_text(stmt, 4)) != CGTP_OK) {
 		err = CGTP_ERR_NOMEM;
 		goto out;
 	}
@@ -379,7 +386,8 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 			goto out;
 		}
 	}
-	conv->title_set = 1;
+	/* A chat saved only for its draft still wants a title later. */
+	conv->title_set = strcmp(conv->title, CGTP_DEFAULT_TITLE) != 0;
 	*out = conv;
 	conv = NULL;
 
@@ -389,6 +397,48 @@ out:
 	sqlite3_exec(st->db, "ROLLBACK", NULL, NULL, NULL);
 	cgtp_conversation_free(conv);
 	return err;
+}
+
+cgtp_err cgtp_storage_edit_message(cgtp_storage *st, int64_t conv_id, int64_t msg_id,
+                                   const char *text, size_t len, time_t now)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+	int n = 1;
+
+	if (!st)
+		return CGTP_ERR_INVALID;
+	err = tx_begin(st);
+	if (err != CGTP_OK)
+		return err;
+	err = prepare(st, text ? "UPDATE messages SET content=? WHERE id=? AND conversation_id=?" :
+	                         "DELETE FROM messages WHERE id=? AND conversation_id=?", &stmt);
+	if (err == CGTP_OK) {
+		if (text)
+			sqlite3_bind_text(stmt, n++, text, (int)len, SQLITE_STATIC);
+		sqlite3_bind_int64(stmt, n++, (sqlite3_int64)msg_id);
+		sqlite3_bind_int64(stmt, n, (sqlite3_int64)conv_id);
+		err = step_done(st, stmt, "editing message");
+		if (err == CGTP_OK && sqlite3_changes(st->db) != 1) {
+			snprintf(st->error, sizeof st->error, "message %lld does not exist", (long long)msg_id);
+			err = CGTP_ERR_NOT_FOUND;
+		}
+	}
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (err == CGTP_OK)
+		err = prepare(st, "UPDATE conversations SET updated_at=? WHERE id=?", &stmt);
+	if (err == CGTP_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)now);
+		sqlite3_bind_int64(stmt, 2, (sqlite3_int64)conv_id);
+		err = step_done(st, stmt, "updating conversation");
+	}
+	sqlite3_finalize(stmt);
+	if (err != CGTP_OK) {
+		tx_rollback(st);
+		return err;
+	}
+	return tx_commit(st);
 }
 
 cgtp_err cgtp_storage_clear_messages(cgtp_storage *st, int64_t id, time_t now)

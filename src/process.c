@@ -3,6 +3,7 @@
  */
 #include "process.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -12,12 +13,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define SLICE_MS 50
+#define MAX_TREE 256
 
 struct cgtp_proc {
 	pid_t pid;
@@ -142,9 +145,11 @@ cgtp_err cgtp_proc_spawn(const cgtp_spawn_options *o, cgtp_proc **out)
 
 	/* posix_spawn() takes non-const arrays but does not modify them. */
 	if (o->search_path)
-		rc = posix_spawnp(&p->pid, o->argv[0], &fa, &attr, (char *const *)o->argv, env);
+		rc = posix_spawnp(&p->pid, o->program ? o->program : o->argv[0], &fa, &attr,
+		                  (char *const *)o->argv, env);
 	else
-		rc = posix_spawn(&p->pid, o->argv[0], &fa, &attr, (char *const *)o->argv, env);
+		rc = posix_spawn(&p->pid, o->program ? o->program : o->argv[0], &fa, &attr,
+		                 (char *const *)o->argv, env);
 	if (rc != 0) {
 		err = rc == ENOENT ? CGTP_ERR_NOT_FOUND : CGTP_ERR_IO;
 		goto out;
@@ -191,6 +196,163 @@ static int reap(cgtp_proc *p, int block)
 	return 1;
 }
 
+/* Reads parent and state from /proc/<pid>/stat. */
+static int proc_stat(pid_t pid, pid_t *parent, char *state)
+{
+	char path[64];
+	char line[512];
+	const char *end;
+	long ppid;
+	FILE *fp;
+	size_t n;
+
+	snprintf(path, sizeof path, "/proc/%ld/stat", (long)pid);
+	fp = fopen(path, "r");
+	if (!fp)
+		return 0;
+	n = fread(line, 1, sizeof line - 1, fp);
+	fclose(fp);
+	line[n] = '\0';
+	/* The command name may contain spaces and parentheses. */
+	end = strrchr(line, ')');
+	if (!end || sscanf(end + 1, " %c %ld", state, &ppid) != 2)
+		return 0;
+	*parent = (pid_t)ppid;
+	return 1;
+}
+
+/* Fills `tree` with `root` and its descendants, parents first. */
+static size_t process_tree(pid_t root, pid_t *tree, int *leaf)
+{
+	size_t n = 1;
+	size_t i;
+
+	tree[0] = root;
+	leaf[0] = 1;
+	for (i = 0; i < n; i++) {
+		DIR *dir = opendir("/proc");
+		struct dirent *e;
+
+		if (!dir)
+			return 0;
+		while (n < MAX_TREE && (e = readdir(dir)) != NULL) {
+			pid_t pid = (pid_t)strtol(e->d_name, NULL, 10);
+			pid_t parent;
+			char state;
+
+			if (pid > 0 && proc_stat(pid, &parent, &state) && parent == tree[i] && state != 'Z') {
+				tree[n] = pid;
+				leaf[n] = 1;
+				leaf[i] = 0;
+				n++;
+			}
+		}
+		closedir(dir);
+	}
+	return n;
+}
+
+static int seccomp_mode(const char *who)
+{
+	char path[64];
+	char line[256];
+	int mode = -1;
+	FILE *fp;
+
+	snprintf(path, sizeof path, "/proc/%s/status", who);
+	fp = fopen(path, "r");
+	if (!fp)
+		return -1;
+	while (fgets(line, sizeof line, fp)) {
+		if (sscanf(line, "Seccomp: %d", &mode) == 1)
+			break;
+	}
+	fclose(fp);
+	return mode;
+}
+
+static int namespace_differs(const char *who, const char *kind)
+{
+	char path[64];
+	char theirs[64];
+	char ours[64];
+	ssize_t a;
+	ssize_t b;
+
+	snprintf(path, sizeof path, "/proc/self/ns/%s", kind);
+	b = readlink(path, ours, sizeof ours);
+	snprintf(path, sizeof path, "/proc/%s/ns/%s", who, kind);
+	a = readlink(path, theirs, sizeof theirs);
+	/* Our own unconfined children are always readable to us. */
+	if (a < 0)
+		return errno == EACCES || errno == EPERM;
+	return b > 0 && (a != b || memcmp(ours, theirs, (size_t)a) != 0);
+}
+
+static int pid_isolated(pid_t pid)
+{
+	struct stat ours;
+	struct stat theirs;
+	char who[32];
+	char path[64];
+	int mode;
+
+	snprintf(who, sizeof who, "%ld", (long)pid);
+	if (namespace_differs(who, "mnt") || namespace_differs(who, "pid"))
+		return 1;
+	snprintf(path, sizeof path, "/proc/%s/root", who);
+	if (stat("/proc/self/root", &ours) == 0 && stat(path, &theirs) == 0 &&
+	    (ours.st_dev != theirs.st_dev || ours.st_ino != theirs.st_ino))
+		return 1;
+	mode = seccomp_mode(who);
+	return mode > 0 && mode != seccomp_mode("self");
+}
+
+int cgtp_proc_isolated(cgtp_proc *p)
+{
+	pid_t tree[MAX_TREE];
+	int leaf[MAX_TREE];
+	int attempt;
+
+	/* A short retry covers a sandbox monitor that is about to exit. */
+	for (attempt = 0; attempt < 4; attempt++) {
+		size_t n;
+		size_t i;
+		pid_t parent;
+		char state;
+		int exposed = 0;
+
+		if (!proc_stat(p->pid, &parent, &state))
+			return 0;
+		if (state == 'Z')
+			return 1;
+		n = process_tree(p->pid, tree, leaf);
+		if (n == 0)
+			return 0;
+		for (i = 0; i < n; i++) {
+			if (leaf[i] && !pid_isolated(tree[i]) && proc_stat(tree[i], &parent, &state) &&
+			    state != 'Z')
+				exposed = 1;
+		}
+		if (!exposed)
+			return 1;
+		poll(NULL, 0, 10);
+	}
+	return 0;
+}
+
+/* Sandboxes may start new sessions, so the group alone is not enough. */
+static void kill_all(const cgtp_proc *p)
+{
+	pid_t tree[MAX_TREE];
+	int leaf[MAX_TREE];
+	size_t n = p->reaped ? 0 : process_tree(p->pid, tree, leaf);
+
+	while (n > 0)
+		kill(tree[--n], SIGKILL);
+	kill(-p->pid, SIGKILL);
+}
+
 void cgtp_proc_free(cgtp_proc *p)
 {
 	if (!p)
@@ -198,7 +360,7 @@ void cgtp_proc_free(cgtp_proc *p)
 	if (p->fd >= 0)
 		close(p->fd);
 	if (!reap(p, 0)) {
-		kill(-p->pid, SIGKILL);
+		kill_all(p);
 		reap(p, 1);
 	}
 	free(p);
@@ -287,6 +449,7 @@ cgtp_err cgtp_proc_run(const cgtp_spawn_options *o, const char *input, size_t le
 	long long deadline;
 	size_t off = 0;
 	int input_open = 1;
+	int checked = 0;
 	int eof;
 	cgtp_err err;
 
@@ -340,6 +503,15 @@ cgtp_err cgtp_proc_run(const cgtp_spawn_options *o, const char *input, size_t le
 			size_t got = 0;
 
 			err = cgtp_proc_read(p, chunk, sizeof chunk, 0, &got, &eof);
+			if (err == CGTP_OK && got && o->require_isolation && !checked) {
+				checked = 1;
+				if (!reap(p, 0) && !cgtp_proc_isolated(p)) {
+					result->unisolated = 1;
+					if (out)
+						cgtp_buf_reset(out);
+					break;
+				}
+			}
 			if (err == CGTP_OK && got)
 				err = collect(out, limit, chunk, got, result);
 		}
@@ -354,7 +526,7 @@ cgtp_err cgtp_proc_run(const cgtp_spawn_options *o, const char *input, size_t le
 	 * take their process group down.
 	 */
 	if (!o->discard_output || result->timed_out || err != CGTP_OK)
-		kill(-p->pid, SIGKILL);
+		kill_all(p);
 	reap(p, 1);
 	result->exit_status = p->status;
 	cgtp_proc_free(p);

@@ -274,10 +274,10 @@ static void test_provider_interface(void)
 	const cgtp_provider_iface *iface;
 	cgtp_provider_config config = { NULL, "test-model", 128, "be brief", NULL, 1 };
 	cgtp_provider *provider = NULL;
-	cgtp_chat_message message = { "user", "hello", 5 };
-	cgtp_chat_request request = { &message, 1, NULL };
+	cgtp_chat_message message = { "user", "hello", 5, NULL };
+	cgtp_chat_request request = { &message, 1, NULL, NULL, 0 };
 	struct sink sink = { 0, 0 };
-	cgtp_provider_callbacks callbacks = { &sink, on_text, NULL, is_cancelled_cb };
+	cgtp_provider_callbacks callbacks = { &sink, on_text, NULL, is_cancelled_cb, NULL };
 	cgtp_provider_result result;
 
 	CHECK(cgtp_loader_new(NULL, &loader) == CGTP_OK);
@@ -379,7 +379,7 @@ static void fake_cancel(cgtp_provider *p)
 }
 
 static const cgtp_provider_iface fake_iface = {
-	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel
+	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel, 0
 };
 
 static cgtp_api_event *wait_event(cgtp_api *api)
@@ -401,7 +401,7 @@ static void test_api_worker(void)
 {
 	cgtp_provider *provider = NULL;
 	cgtp_api *api = NULL;
-	cgtp_chat_message msg = { "user", "world", 5 };
+	cgtp_chat_message msg = { "user", "world", 5, NULL };
 	cgtp_api_event *ev;
 	char text[64] = "";
 	unsigned gen = 0;

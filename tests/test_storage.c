@@ -194,7 +194,50 @@ static void test_newer_schema_rejected(void)
 	raw_exec("PRAGMA user_version = 99");
 	CHECK(cgtp_storage_open(DB_PATH, &st, err, sizeof err) == CGTP_ERR_STORAGE);
 	CHECK(st == NULL && strstr(err, "newer version") != NULL);
-	raw_exec("PRAGMA user_version = 1");
+	raw_exec("PRAGMA user_version = 2");
+}
+
+static void test_migration_draft_and_edit(void)
+{
+	cgtp_storage *st = NULL;
+	cgtp_conversation *conv;
+	cgtp_conversation *back = NULL;
+	char err[256];
+
+	remove(DB_PATH);
+	raw_exec("CREATE TABLE conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,"
+	         " model TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
+	         "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL"
+	         " REFERENCES conversations(id) ON DELETE CASCADE, seq INTEGER NOT NULL, role TEXT NOT NULL,"
+	         " content TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (conversation_id, seq));"
+	         "INSERT INTO conversations VALUES (1, 'old', 'model-old', 1, 1);"
+	         "PRAGMA user_version = 1");
+	CHECK(cgtp_storage_open(DB_PATH, &st, err, sizeof err) == CGTP_OK);
+	CHECK(cgtp_storage_load(st, 1, &back) == CGTP_OK && strcmp(back->draft, "") == 0);
+	cgtp_conversation_free(back);
+
+	/* Two chats keep their own model and half written prompt. */
+	conv = cgtp_conversation_new("model-b");
+	cgtp_conversation_set_draft(conv, "half written\nprompt");
+	CHECK(cgtp_storage_save(st, conv) == CGTP_OK);
+	CHECK(cgtp_storage_load(st, conv->id, &back) == CGTP_OK);
+	CHECK(back && strcmp(back->model, "model-b") == 0 && !back->title_set);
+	CHECK(back && strcmp(back->draft, "half written\nprompt") == 0);
+	cgtp_conversation_free(back);
+	CHECK(cgtp_storage_load(st, 1, &back) == CGTP_OK && strcmp(back->model, "model-old") == 0);
+	cgtp_conversation_free(back);
+
+	cgtp_conversation_add(conv, msg(CGTP_ROLE_USER, "first", 1));
+	cgtp_conversation_add(conv, msg(CGTP_ROLE_ASSISTANT, "second", 2));
+	CHECK(cgtp_storage_save(st, conv) == CGTP_OK);
+	CHECK(cgtp_storage_edit_message(st, conv->id, conv->messages[0]->id, "edited", 6, 3) == CGTP_OK);
+	CHECK(cgtp_storage_edit_message(st, conv->id, conv->messages[1]->id, NULL, 0, 4) == CGTP_OK);
+	CHECK(cgtp_storage_edit_message(st, 1, conv->messages[0]->id, "x", 1, 5) == CGTP_ERR_NOT_FOUND);
+	CHECK(cgtp_storage_load(st, conv->id, &back) == CGTP_OK);
+	CHECK(back && back->count == 1 && strcmp(back->messages[0]->text, "edited") == 0);
+	cgtp_conversation_free(back);
+	cgtp_conversation_free(conv);
+	cgtp_storage_close(st);
 }
 
 int main(void)
@@ -219,6 +262,7 @@ int main(void)
 
 	test_persistence_clear_delete();
 	test_newer_schema_rejected();
+	test_migration_draft_and_edit();
 	remove(DB_PATH);
 
 	if (failures) {

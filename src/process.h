@@ -23,15 +23,17 @@ extern "C" {
 #endif
 
 typedef struct cgtp_spawn_options {
-	const char *const *argv;     /* NULL terminated, argv[0] is the program */
+	const char *program;         /* file to execute; NULL means argv[0] */
+	const char *const *argv;     /* NULL terminated */
 	int search_path;             /* non-zero: look argv[0] up in PATH */
 	const char *const *env_keep; /* NULL terminated names copied from us */
 	const char *const *env_set;  /* NULL terminated "NAME=value", may be NULL */
 	int merge_stderr;            /* capture stderr together with stdout */
 	int discard_output;          /* send stdout and stderr to /dev/null */
+	/* cgtp_proc_run: kill the child if, when it first writes output, it
+	 * is not isolated from this process (see cgtp_proc_isolated). */
+	int require_isolation;
 } cgtp_spawn_options;
-
-typedef int (*cgtp_cancel_fn)(void *userdata);
 
 typedef struct cgtp_proc cgtp_proc;
 
@@ -51,10 +53,18 @@ CGTP_API cgtp_err cgtp_proc_write(cgtp_proc *proc, const char *data, size_t len,
 CGTP_API cgtp_err cgtp_proc_read(cgtp_proc *proc, char *buf, size_t cap, int timeout_ms,
                                  size_t *got, int *eof);
 
+/*
+ * True when every leaf process below (or being) the child differs from us in
+ * mount or PID namespace, root directory or seccomp mode, or has already
+ * exited. Linux specific; false when /proc cannot be inspected.
+ */
+CGTP_API int cgtp_proc_isolated(cgtp_proc *proc);
+
 typedef struct cgtp_run_result {
 	int exit_status; /* exit code, or 128 + signal number */
 	int truncated;   /* output exceeded the limit and was cut */
 	int timed_out;
+	int unisolated;  /* killed by require_isolation; output is discarded */
 } cgtp_run_result;
 
 /*

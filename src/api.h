@@ -13,6 +13,7 @@
 #define CGTP_API_H
 
 #include "provider.h"
+#include "toolhost.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,7 @@ extern "C" {
 typedef enum cgtp_api_event_type {
 	CGTP_API_EV_TEXT = 1,   /* text: assistant text chunk */
 	CGTP_API_EV_NOTICE,     /* text: progress message (e.g. retrying) */
+	CGTP_API_EV_APPROVAL,   /* text: what the user must allow or deny */
 	CGTP_API_EV_DONE,       /* result: finished successfully */
 	CGTP_API_EV_ERROR       /* result: failed or cancelled (terminal) */
 } cgtp_api_event_type;
@@ -48,6 +50,15 @@ CGTP_API void cgtp_api_free(cgtp_api *api);
  */
 CGTP_API cgtp_err cgtp_api_submit(cgtp_api *api, const cgtp_chat_message *messages, size_t count,
                                   const char *system_prompt, unsigned *generation);
+
+/*
+ * Offers tools to the model. `host` is borrowed until cgtp_api_free(); call
+ * only while no request is running.
+ */
+CGTP_API void cgtp_api_set_tools(cgtp_api *api, const cgtp_tool_host *host);
+
+/* Answers a pending CGTP_API_EV_APPROVAL. */
+CGTP_API void cgtp_api_answer(cgtp_api *api, int allow);
 
 /* Thread-safe; asks the provider to abort the running request. */
 CGTP_API void cgtp_api_cancel(cgtp_api *api);

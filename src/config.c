@@ -52,9 +52,12 @@ cgtp_err cgtp_config_defaults(cgtp_config *cfg)
 	cfg->max_tokens = CGTP_DEFAULT_MAX_TOKENS;
 	cfg->streaming = 1;
 	cfg->sidebar = 0;
+	cfg->tool_timeout = CGTP_DEFAULT_TOOL_TIMEOUT;
 	if (set_string(&cfg->provider, "anthropic", 9) != CGTP_OK ||
 	    set_string(&cfg->model, CGTP_DEFAULT_MODEL, strlen(CGTP_DEFAULT_MODEL)) != CGTP_OK ||
-	    set_string(&cfg->theme, "dark", 4) != CGTP_OK) {
+	    set_string(&cfg->theme, "dark", 4) != CGTP_OK ||
+	    set_string(&cfg->clipboard, "auto", 4) != CGTP_OK ||
+	    set_string(&cfg->frontend, "tui", 3) != CGTP_OK) {
 		cgtp_config_free(cfg);
 		return CGTP_ERR_NOMEM;
 	}
@@ -73,6 +76,18 @@ void cgtp_config_free(cgtp_config *cfg)
 	free(cfg->base_url);
 	free(cfg->system_prompt);
 	free(cfg->database);
+	if (cfg->brave_api_key) {
+		memset(cfg->brave_api_key, 0, strlen(cfg->brave_api_key));
+		free(cfg->brave_api_key);
+	}
+	free(cfg->clipboard);
+	free(cfg->frontend);
+	free(cfg->npx_path);
+	free(cfg->mcp_brave_package);
+	free(cfg->mcp_brave_tools);
+	free(cfg->tool_interp_python);
+	free(cfg->tool_interp_perl);
+	free(cfg->tool_shell);
 	memset(cfg, 0, sizeof *cfg);
 }
 
@@ -124,6 +139,85 @@ static int valid_name(const char *v, size_t n)
 			return 0;
 	}
 	return 1;
+}
+
+static int is_word(const char *v, size_t n, const char *word)
+{
+	return strlen(word) == n && strncmp(v, word, n) == 0;
+}
+
+static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, const char *val,
+                               size_t vlen, int line, char *errbuf, size_t errcap)
+{
+	char **field = NULL;
+	int absolute = 0;
+	int n;
+	int b;
+
+	if (is_word(key, klen, "clipboard")) {
+		if (!is_word(val, vlen, "auto") && !is_word(val, vlen, "osc52") &&
+		    !is_word(val, vlen, "xterm") && !is_word(val, vlen, "wayland") &&
+		    !is_word(val, vlen, "x11")) {
+			fail(errbuf, errcap, "clipboard must be auto, osc52, xterm, wayland or x11", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->clipboard, val, vlen);
+	}
+	if (is_word(key, klen, "frontend")) {
+		if (!is_word(val, vlen, "tui") && !is_word(val, vlen, "x11")) {
+			fail(errbuf, errcap, "frontend must be tui or x11", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->frontend, val, vlen);
+	}
+	if (is_word(key, klen, "mcp_brave") || is_word(key, klen, "mcp_require_sandbox")) {
+		if (parse_bool(val, vlen, &b) != 0) {
+			fail(errbuf, errcap, "expected true or false", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		if (is_word(key, klen, "mcp_brave"))
+			cfg->mcp_brave = b;
+		else
+			cfg->mcp_require_sandbox = b;
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "tool_timeout")) {
+		if (parse_tokens(val, vlen, &n) != 0 || n > 3600) {
+			fail(errbuf, errcap, "tool_timeout must be between 1 and 3600 seconds", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		cfg->tool_timeout = n;
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "brave_api_key")) {
+		field = &cfg->brave_api_key;
+	} else if (is_word(key, klen, "npx_path")) {
+		field = &cfg->npx_path;
+	} else if (is_word(key, klen, "mcp_brave_package")) {
+		if (vlen > 0 && val[0] == '-') {
+			fail(errbuf, errcap, "mcp_brave_package must be a package name", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		field = &cfg->mcp_brave_package;
+	} else if (is_word(key, klen, "mcp_brave_tools")) {
+		field = &cfg->mcp_brave_tools;
+	} else if (is_word(key, klen, "tool_interp_python")) {
+		field = &cfg->tool_interp_python;
+		absolute = 1;
+	} else if (is_word(key, klen, "tool_interp_perl")) {
+		field = &cfg->tool_interp_perl;
+		absolute = 1;
+	} else if (is_word(key, klen, "tool_shell")) {
+		field = &cfg->tool_shell;
+		absolute = 1;
+	} else {
+		return CGTP_ERR_NOT_FOUND;
+	}
+	if (absolute && vlen > 0 && val[0] != '/') {
+		fail(errbuf, errcap, "sandboxed launchers need an absolute path", NULL, line);
+		return CGTP_ERR_PARSE;
+	}
+	return set_string(field, val, vlen);
 }
 
 static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const char *val, size_t vlen,
@@ -182,6 +276,13 @@ static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const 
 	if (IS("database"))
 		return set_string(&cfg->database, val, vlen);
 #undef IS
+
+	{
+		cgtp_err err = apply_tool_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
+
+		if (err != CGTP_ERR_NOT_FOUND)
+			return err;
+	}
 
 	{
 		char name[64];
@@ -384,21 +485,29 @@ cgtp_err cgtp_config_apply_env(cgtp_config *cfg, char *errbuf, size_t errcap)
 	static const struct {
 		const char *env;
 		const char *key;
+		const char *provider; /* NULL: applies to every provider */
 	} map[] = {
-		{ "CGTP_PROVIDER", "provider" },
-		{ "CGTP_MODEL", "model" },
-		{ "CGTP_MAX_TOKENS", "max_tokens" },
-		{ "CGTP_THEME", "theme" },
-		{ "CGTP_STREAMING", "streaming" },
-		{ "CGTP_DB", "database" },
-		{ "ANTHROPIC_BASE_URL", "base_url" },
-		{ "ANTHROPIC_API_KEY", "api_key" }
+		{ "CGTP_PROVIDER", "provider", NULL },
+		{ "CGTP_MODEL", "model", NULL },
+		{ "CGTP_MAX_TOKENS", "max_tokens", NULL },
+		{ "CGTP_THEME", "theme", NULL },
+		{ "CGTP_STREAMING", "streaming", NULL },
+		{ "CGTP_DB", "database", NULL },
+		{ "CGTP_FRONTEND", "frontend", NULL },
+		{ "ANTHROPIC_BASE_URL", "base_url", "anthropic" },
+		{ "ANTHROPIC_API_KEY", "api_key", "anthropic" },
+		{ "OPENAI_BASE_URL", "base_url", "openai" },
+		{ "OPENAI_API_KEY", "api_key", "openai" },
+		{ "BRAVE_API_KEY", "brave_api_key", NULL }
 	};
 	size_t i;
 
 	for (i = 0; i < sizeof map / sizeof map[0]; i++) {
 		cgtp_err err;
 
+		/* A key must never reach a server it was not issued for. */
+		if (map[i].provider && strcmp(cfg->provider, map[i].provider) != 0)
+			continue;
 		v = getenv(map[i].env);
 		if (!v || !*v)
 			continue;

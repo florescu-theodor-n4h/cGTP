@@ -14,13 +14,14 @@
 #include <stdint.h>
 #include <time.h>
 
+#include "clipsink.h"
 #include "module.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define CGTP_TUI_IFACE_VERSION 1u
+#define CGTP_TUI_IFACE_VERSION 2u
 
 typedef enum cgtp_ui_role {
 	CGTP_UI_USER = 0,
@@ -30,18 +31,24 @@ typedef enum cgtp_ui_role {
 
 typedef enum cgtp_ui_event_type {
 	CGTP_UI_EV_NONE = 0,
-	CGTP_UI_EV_SUBMIT,  /* text: the message the user entered */
+	CGTP_UI_EV_SUBMIT,  /* text: the message, context: pinned blocks or NULL */
 	CGTP_UI_EV_CANCEL,  /* interrupt the running generation */
 	CGTP_UI_EV_QUIT,
 	CGTP_UI_EV_NEW,     /* start a new conversation */
 	CGTP_UI_EV_SWITCH,  /* id: conversation to open */
-	CGTP_UI_EV_DELETE   /* id: conversation to delete */
+	CGTP_UI_EV_DELETE,  /* id: conversation to delete */
+	/* message, offset, length: a block; text: replacement, NULL to delete */
+	CGTP_UI_EV_EDIT_BLOCK,
+	CGTP_UI_EV_APPROVAL /* id: non-zero when the user allowed the request */
 } cgtp_ui_event_type;
 
 typedef struct cgtp_ui_event {
 	cgtp_ui_event_type type;
 	const char *text; /* valid until the next poll() or close() */
+	const char *context;
 	int64_t id;
+	size_t message; /* index, not counting CGTP_UI_INFO messages */
+	size_t offset, length;
 } cgtp_ui_event;
 
 typedef struct cgtp_ui_conv {
@@ -54,6 +61,8 @@ typedef struct cgtp_ui_conv {
 typedef struct cgtp_tui_options {
 	const char *theme; /* "dark" or "light" */
 	int show_sidebar;
+	const char *clipboard; /* "auto", "osc52", "xterm", "wayland" or "x11" */
+	const cgtp_clip_iface *x11_clipboard; /* optional, borrowed */
 } cgtp_tui_options;
 
 typedef struct cgtp_tui cgtp_tui;
@@ -80,6 +89,12 @@ typedef struct cgtp_tui_iface {
 	cgtp_err (*set_conversations)(cgtp_tui *tui, const cgtp_ui_conv *list, size_t count,
 	                              int64_t active);
 	void (*redraw)(cgtp_tui *tui);
+	/* Shows `body` full screen until the user answers with an APPROVAL
+	 * event. A NULL body closes the dialog. */
+	cgtp_err (*ask_approval)(cgtp_tui *tui, const char *title, const char *body);
+	/* The unsent prompt. The result is valid until the next call. */
+	const char *(*get_draft)(cgtp_tui *tui);
+	cgtp_err (*set_draft)(cgtp_tui *tui, const char *text);
 } cgtp_tui_iface;
 
 #ifdef __cplusplus

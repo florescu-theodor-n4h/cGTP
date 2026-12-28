@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "input.h"
+#include "blocks.h"
 #include "render.h"
 #include "text.h"
 
@@ -179,8 +180,27 @@ static void test_input_buffer(void)
 	cgtp_input_free(&in);
 }
 
+static void test_blocks(void)
+{
+	const char *src = "para one\nstill one\n\n```c\nint a;\n\nint b;\n```\ntail";
+	cgtp_block b[4];
+	size_t off;
+	size_t len;
+
+	CHECK(cgtp_blocks_split(src, strlen(src), b, 4) == 3);
+	CHECK(b[0].len == 18 && !b[0].code);
+	CHECK(b[1].code);
+	cgtp_block_body(src, &b[1], &off, &len);
+	CHECK(len == 14 && memcmp(src + off, "int a;\n\nint b;", len) == 0);
+	CHECK(b[2].off == strlen(src) - 4);
+	CHECK(cgtp_blocks_split("```\nopen", 8, b, 4) == 1);
+	cgtp_block_body("```\nopen", &b[0], &off, &len);
+	CHECK(len == 4 && off == 4);
+}
+
 int main(void)
 {
+	test_blocks();
 	test_wrapping();
 	test_code_block();
 	test_unterminated_fence();

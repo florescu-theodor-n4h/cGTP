@@ -12,7 +12,7 @@
  *
  * Environment overrides: ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL,
  * CGTP_PROVIDER, CGTP_MODEL, CGTP_MAX_TOKENS, CGTP_THEME, CGTP_STREAMING,
- * CGTP_DB, CGTP_CONFIG (file location).
+ * CGTP_DB, CGTP_CONFIG (file location), BRAVE_API_KEY.
  */
 #ifndef CGTP_CONFIG_H
 #define CGTP_CONFIG_H
@@ -28,6 +28,7 @@ extern "C" {
 #define CGTP_DEFAULT_MODEL "claude-sonnet-4-5"
 #define CGTP_DEFAULT_MAX_TOKENS 4096
 #define CGTP_MAX_TOKENS_LIMIT 200000
+#define CGTP_DEFAULT_TOOL_TIMEOUT 60
 
 typedef struct cgtp_config {
 	char *provider;      /* module suffix: "anthropic" */
@@ -40,6 +41,19 @@ typedef struct cgtp_config {
 	char *base_url;      /* NULL: provider default */
 	char *system_prompt; /* NULL: none */
 	char *database;      /* NULL: default location */
+	char *clipboard;     /* "auto", "osc52", "xterm" or "wayland" */
+	char *frontend;      /* "tui" or "x11" */
+	/* Tools are off unless configured. */
+	int mcp_brave;
+	int mcp_require_sandbox;
+	char *brave_api_key;
+	char *npx_path;           /* NULL: "npx" from PATH */
+	char *mcp_brave_package;  /* NULL: the default package */
+	char *mcp_brave_tools;    /* NULL: the default allow list */
+	char *tool_interp_python; /* sandboxed launchers, NULL: disabled */
+	char *tool_interp_perl;
+	char *tool_shell;
+	int tool_timeout;         /* seconds */
 } cgtp_config;
 
 CGTP_API cgtp_err cgtp_config_defaults(cgtp_config *cfg);

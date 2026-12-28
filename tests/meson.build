@@ -24,12 +24,37 @@ test_process = executable('test_process', 'test_process.c',
 
 test('process', test_process)
 
+test_tools = executable('test_tools', 'test_tools.c',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, api_dep, sandbox_dep, tools_dep])
+
+test('tools', test_tools, args: [files('fake_mcp.py')])
+
+test_sandbox = executable('test_sandbox', 'test_sandbox.c',
+  include_directories: inc,
+  dependencies: [module_dep, sandbox_dep])
+
 sh = find_program('sh', required: false)
 readelf = find_program('readelf', required: false)
+
+xvfb_run = find_program('xvfb-run', required: false)
+xclip = find_program('xclip', required: false)
+if xvfb_run.found() and xclip.found()
+  test_clip_x11 = executable('test_clip_x11', 'test_clip_x11.c',
+    include_directories: inc,
+    dependencies: [module_dep, message_dep, process_dep],
+    build_by_default: false)
+  test('clip-x11', xvfb_run, args: ['-a', test_clip_x11],
+    env: {'CGTP_MODULE_PATH': fs.parent(clip_x11_mod.full_path())},
+    depends: [test_clip_x11, clip_x11_mod], timeout: 60)
+endif
+if sh.found()
+  test('sandbox', sh, args: [files('test_sandbox.sh'), test_sandbox], timeout: 90)
+endif
 if sh.found() and readelf.found()
   test('dynamic-linking', sh,
     args: [files('../tools/check-dynamic.sh'), meson.project_build_root()],
-    depends: [cgtp_exe, app_mod, tui_mod, anthropic_mod])
+    depends: [cgtp_exe, app_mod, tui_mod, anthropic_mod, openai_mod])
 endif
 
 test('core', test_core,

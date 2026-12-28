@@ -147,6 +147,7 @@ static cgtp_err build_search_path(cgtp_loader *loader, const char *argv0)
 		APPEND("%s%c", exe_dir, PATH_LIST_SEP);
 		APPEND("%s/../tui%c", exe_dir, PATH_LIST_SEP);
 		APPEND("%s/../providers/anthropic%c", exe_dir, PATH_LIST_SEP);
+		APPEND("%s/../providers/openai%c", exe_dir, PATH_LIST_SEP);
 	}
 	APPEND("%s", CGTP_MODULE_DIR);
 #undef APPEND

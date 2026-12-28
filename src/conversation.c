@@ -24,9 +24,10 @@ cgtp_conversation *cgtp_conversation_new(const char *model)
 		return NULL;
 	conv->title = dup_string(CGTP_DEFAULT_TITLE);
 	conv->model = dup_string(model ? model : "");
+	conv->draft = dup_string("");
 	conv->created = time(NULL);
 	conv->updated = conv->created;
-	if (!conv->title || !conv->model) {
+	if (!conv->title || !conv->model || !conv->draft) {
 		cgtp_conversation_free(conv);
 		return NULL;
 	}
@@ -42,6 +43,16 @@ void cgtp_conversation_clear(cgtp_conversation *conv)
 	conv->count = 0;
 }
 
+void cgtp_conversation_remove(cgtp_conversation *conv, size_t index)
+{
+	if (!conv || index >= conv->count)
+		return;
+	cgtp_message_free(conv->messages[index]);
+	memmove(conv->messages + index, conv->messages + index + 1,
+	        (conv->count - index - 1) * sizeof *conv->messages);
+	conv->count--;
+}
+
 void cgtp_conversation_free(cgtp_conversation *conv)
 {
 	if (!conv)
@@ -50,6 +61,7 @@ void cgtp_conversation_free(cgtp_conversation *conv)
 	free(conv->messages);
 	free(conv->title);
 	free(conv->model);
+	free(conv->draft);
 	free(conv);
 }
 
@@ -100,6 +112,13 @@ cgtp_err cgtp_conversation_set_model(cgtp_conversation *conv, const char *model)
 	if (!conv || !model)
 		return CGTP_ERR_INVALID;
 	return replace_string(&conv->model, model);
+}
+
+cgtp_err cgtp_conversation_set_draft(cgtp_conversation *conv, const char *draft)
+{
+	if (!conv || !draft)
+		return CGTP_ERR_INVALID;
+	return replace_string(&conv->draft, draft);
 }
 
 cgtp_err cgtp_conversation_auto_title(cgtp_conversation *conv, const char *text, size_t len)
