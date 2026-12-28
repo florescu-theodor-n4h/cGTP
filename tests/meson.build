@@ -50,6 +50,15 @@ test('modules', find_program('sh'),
   env: {'CGTP_MODULE_PATH': fs.parent(pictures_mod.full_path())},
   depends: [pictures_mod, gpio_mod, console_mod, git_mod])
 
+test_ide = executable('test_ide', 'test_ide.c',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep])
+
+test('ide', find_program('sh'),
+  args: [files('test_ide.sh'), test_ide],
+  env: {'CGTP_MODULE_PATH': fs.parent(ide_mod.full_path())},
+  depends: [ide_mod, index_mod], timeout: 60)
+
 test_tools = executable('test_tools', 'test_tools.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, api_dep, sandbox_dep, tools_dep, session_dep])
