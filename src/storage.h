@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define CGTP_STORAGE_SCHEMA_VERSION 3
+#define CGTP_STORAGE_SCHEMA_VERSION 4
 
 typedef struct cgtp_storage cgtp_storage;
 

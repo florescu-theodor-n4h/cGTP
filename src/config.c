@@ -53,6 +53,7 @@ cgtp_err cgtp_config_defaults(cgtp_config *cfg)
 	cfg->streaming = 1;
 	cfg->sidebar = 0;
 	cfg->tool_timeout = CGTP_DEFAULT_TOOL_TIMEOUT;
+	cfg->session_tools = 1;
 	if (set_string(&cfg->provider, "anthropic", 9) != CGTP_OK ||
 	    set_string(&cfg->model, CGTP_DEFAULT_MODEL, strlen(CGTP_DEFAULT_MODEL)) != CGTP_OK ||
 	    set_string(&cfg->theme, "dark", 4) != CGTP_OK ||
@@ -181,15 +182,27 @@ static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, c
 		}
 		return set_string(&cfg->frontend, val, vlen);
 	}
-	if (is_word(key, klen, "mcp_brave") || is_word(key, klen, "mcp_require_sandbox")) {
+	if (is_word(key, klen, "mcp_brave") || is_word(key, klen, "mcp_require_sandbox") ||
+	    is_word(key, klen, "session_tools")) {
 		if (parse_bool(val, vlen, &b) != 0) {
 			fail(errbuf, errcap, "expected true or false", NULL, line);
 			return CGTP_ERR_PARSE;
 		}
 		if (is_word(key, klen, "mcp_brave"))
 			cfg->mcp_brave = b;
+		else if (is_word(key, klen, "session_tools"))
+			cfg->session_tools = b;
 		else
 			cfg->mcp_require_sandbox = b;
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "thinking_budget")) {
+		if (!(vlen == 1 && val[0] == '0') && (parse_tokens(val, vlen, &n) != 0 || n < 1024)) {
+			fail(errbuf, errcap, "thinking_budget must be 0 or 1024..200000 (and below max_tokens)",
+			     NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		cfg->thinking_budget = vlen == 1 && val[0] == '0' ? 0 : n;
 		return CGTP_OK;
 	}
 	if (is_word(key, klen, "tool_timeout")) {

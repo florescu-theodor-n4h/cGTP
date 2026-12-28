@@ -137,10 +137,34 @@ in the middle, the partial reply is kept and saved. Ctrl+R (or `/retry`)
 then lets the model continue exactly where it stopped, in the same message.
 `/continue` extends a reply that finished normally.
 
+### Long conversations, thinking and session tools
+
+`/summarize` condenses everything so far into a summary stored with the
+chat. The older messages stay visible, but requests carry the summary
+instead, so long chats stay focused and cheap. cgtp suggests this when a
+request gets large.
+
+`thinking_budget=N` (or `/think on [N]`, `/think off`) turns on extended
+thinking; it appears as a dim "Thinking" block. If the model or account
+rejects it, cgtp switches it off, says so, and sends the message anyway.
+
+With a provider that supports tools, the model also gets a few session
+tools (`session_tools=false` removes them):
+
+| Tool | What happens |
+| --- | --- |
+| `request_summary` | a summary is made when the reply ends |
+| `alert_user` | info or warning notice, or a full-screen emergency you must acknowledge, with a preset message (break, safety, hardware, privacy, crisis) and a sound (bell, chime, alarm) |
+| `request_stop` | the current reply ends |
+| `suggest_delete` | you are told why; only `/delete` deletes |
+| `subtask` | a self-contained question goes to a fresh request without history or tools |
+
+Alerts and subtasks are rate limited per reply.
+
 ### Commands
 
 `/help`, `/new`, `/clear`, `/title TEXT`, `/delete`, `/retry`, `/continue`,
-`/model [NAME]`, `/quit`.
+`/summarize`, `/think on|off`, `/save FILE`, `/model [NAME]`, `/quit`.
 
 ### Configuration
 

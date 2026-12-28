@@ -110,6 +110,9 @@ typedef struct cgtp_tui_iface {
 	void (*set_view)(cgtp_tui *tui, const cgtp_ui_view *view);
 	/* Gives the terminal back and stops the process until it is resumed. */
 	void (*suspend)(cgtp_tui *tui);
+	/* level 0 info, 1 warning, 2 emergency (must be acknowledged);
+	 * sound "none", "bell", "chime" or "alarm". `text` is plain text. */
+	void (*alert)(cgtp_tui *tui, int level, const char *sound, const char *text);
 } cgtp_tui_iface;
 
 #ifdef __cplusplus

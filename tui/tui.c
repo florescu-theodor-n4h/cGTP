@@ -755,14 +755,18 @@ static void draw_input(cgtp_tui *tui)
 static void draw_viewer(cgtp_tui *tui)
 {
 	int approval = tui->mode == MODE_APPROVAL;
-	int top = approval ? 1 : 0;
+	int titled = approval || (tui->viewer.title && tui->viewer.title[0]);
+	int top = titled ? 1 : 0;
 	int height = tui->rows - top - 1 > 0 ? tui->rows - top - 1 : 1;
 	char hint[160];
 	int row;
 
 	cgtp_viewer_layout(&tui->viewer, tui->cols > 8 ? tui->cols : 8, height);
-	if (approval)
-		put_text(tui, 0, 0, tui->cols, tui->viewer.title, strlen(tui->viewer.title), CGTP_ST_ERROR);
+	if (titled) {
+		put_fill(tui, 0, 0, tui->cols, approval ? CGTP_ST_TEXT : CGTP_ST_STATUS_BUSY);
+		put_text(tui, 0, 0, tui->cols, tui->viewer.title, strlen(tui->viewer.title),
+		         approval ? CGTP_ST_ERROR : CGTP_ST_STATUS_BUSY);
+	}
 	for (row = 0; row < height; row++) {
 		size_t idx = (size_t)(tui->viewer.scroll + row);
 
@@ -774,6 +778,8 @@ static void draw_viewer(cgtp_tui *tui)
 	else if (approval)
 		snprintf(hint, sizeof hint, "y run   n/Esc deny   j/k scroll   (%zu lines)",
 		         tui->viewer.r.nlines);
+	else if (titled)
+		snprintf(hint, sizeof hint, "Enter or q: acknowledge");
 	else
 		snprintf(hint, sizeof hint, "y copy   j/k scroll   q/Esc close   (%zu lines)",
 		         tui->viewer.r.nlines);
@@ -2252,6 +2258,45 @@ static void tui_suspend(cgtp_tui *tui)
 	tui->dirty = 1;
 }
 
+/* The sound library is the terminal's own bell and flash. */
+static void play(const char *sound)
+{
+	int times = 0;
+	int i;
+
+	if (!sound || strcmp(sound, "none") == 0)
+		return;
+	times = strcmp(sound, "alarm") == 0 ? 5 : strcmp(sound, "chime") == 0 ? 2 : 1;
+	for (i = 0; i < times; i++) {
+		if (i > 0)
+			napms(160);
+		beep();
+		if (times == 5)
+			flash();
+	}
+}
+
+static void tui_alert(cgtp_tui *tui, int level, const char *sound, const char *text)
+{
+	play(sound);
+	tui->dirty = 1;
+	/* An open approval waits on the worker; it must not be covered. */
+	if (level >= 2 && tui->mode != MODE_APPROVAL &&
+	    cgtp_viewer_set(&tui->viewer, "  EMERGENCY  ", text, strlen(text)) == CGTP_OK) {
+		if (tui->mode == MODE_INSERT || tui->mode == MODE_NORMAL || tui->mode == MODE_PANEL)
+			tui->return_mode = tui->mode;
+		else if (tui->mode != MODE_VIEWER)
+			tui->return_mode = MODE_INSERT;
+		tui->mode = MODE_VIEWER;
+		flushinp();
+		tui->pending_valid = 0;
+		return;
+	}
+	tui_set_notice(tui, text);
+	if (level == 0)
+		flash_msg(tui, "%s", "The assistant left you a note");
+}
+
 static const cgtp_tui_iface tui_iface = {
 	tui_open,
 	tui_close,
@@ -2269,7 +2314,8 @@ static const cgtp_tui_iface tui_iface = {
 	tui_set_draft,
 	tui_get_view,
 	tui_set_view,
-	tui_suspend
+	tui_suspend,
+	tui_alert
 };
 
 static const cgtp_module_info tui_info = {

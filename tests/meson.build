@@ -51,7 +51,7 @@ test('modules', find_program('sh'),
 
 test_tools = executable('test_tools', 'test_tools.c',
   include_directories: inc,
-  dependencies: [module_dep, message_dep, api_dep, sandbox_dep, tools_dep])
+  dependencies: [module_dep, message_dep, api_dep, sandbox_dep, tools_dep, session_dep])
 
 test('tools', test_tools, args: [files('fake_mcp.py')])
 

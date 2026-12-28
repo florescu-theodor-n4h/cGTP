@@ -49,10 +49,10 @@ static cgtp_err ask(const cgtp_provider_iface *iface, const char *base, const ch
                     struct sink *s, cgtp_provider_result *res)
 {
 	char url[256];
-	cgtp_provider_config config = { "test-key", "m", 64, NULL, url, 1 };
+	cgtp_provider_config config = { "test-key", "m", 64, NULL, url, 1, 0 };
 	cgtp_chat_message msg = { "user", "hi", 2, NULL };
 	cgtp_chat_request req = { &msg, 1, NULL, NULL, 0 };
-	cgtp_provider_callbacks cb = { s, on_text, on_notice, NULL, NULL };
+	cgtp_provider_callbacks cb = { s, on_text, on_notice, NULL, NULL, NULL };
 	cgtp_provider *p = NULL;
 	cgtp_err err;
 
@@ -92,6 +92,28 @@ int main(int argc, char **argv)
 
 	CHECK(ask(iface, argv[1], "/stall", &s, &res) == CGTP_OK);
 	CHECK(strcmp(s.text, "first half, second half") == 0);
+
+	/* Rejected thinking turns itself off and the message still goes through. */
+	{
+		char url[256];
+		cgtp_provider_config config = { "test-key", "m", 4096, NULL, url, 1, 2048 };
+		cgtp_chat_message msg = { "user", "hi", 2, NULL };
+		cgtp_chat_request req = { &msg, 1, NULL, NULL, 0 };
+		cgtp_provider_callbacks cb = { &s, on_text, on_notice, NULL, NULL, NULL };
+		cgtp_provider *p = NULL;
+
+		snprintf(url, sizeof url, "%s/nothink", argv[1]);
+		CHECK(iface->create(&config, &p) == CGTP_OK);
+		memset(&s, 0, sizeof s);
+		CHECK(p && iface->send(p, &req, &cb, &res) == CGTP_OK);
+		CHECK(strcmp(s.text, "first half, second half") == 0);
+		CHECK(s.notices == 1 && strstr(s.notice, "thinking was rejected") &&
+		      strstr(s.notice, "not supported"));
+		memset(&s, 0, sizeof s);
+		CHECK(p && iface->send(p, &req, &cb, &res) == CGTP_OK && s.notices == 0);
+		CHECK(p && iface->set_thinking(p, 2048) == CGTP_OK);
+		iface->destroy(p);
+	}
 
 	cgtp_loader_free(loader);
 	return failures ? 1 : 0;

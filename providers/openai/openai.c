@@ -324,6 +324,12 @@ static void cancel(cgtp_provider *p)
 	cgtp_http_wake(p->http);
 }
 
+static cgtp_err set_thinking(cgtp_provider *p, int budget)
+{
+	(void)p;
+	return budget == 0 ? CGTP_OK : CGTP_ERR_UNSUPPORTED;
+}
+
 static cgtp_err module_init(cgtp_loader *host)
 {
 	(void)host;
@@ -338,7 +344,8 @@ static const cgtp_provider_iface openai_iface = {
 	set_model,
 	send_request,
 	cancel,
-	0
+	0,
+	set_thinking
 };
 
 static const cgtp_module_info openai_info = {

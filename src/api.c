@@ -119,6 +119,13 @@ static void on_text(void *userdata, const char *text, size_t len)
 		ctx->failure = err;
 }
 
+static void on_thinking(void *userdata, const char *text, size_t len)
+{
+	struct cb_ctx *ctx = userdata;
+
+	(void)post_event(ctx->api, CGTP_API_EV_THINKING, ctx->generation, text, len, NULL);
+}
+
 static void on_notice(void *userdata, const char *message)
 {
 	struct cb_ctx *ctx = userdata;
@@ -311,6 +318,7 @@ static void run_job(cgtp_api *api, struct job *job)
 	callbacks.on_notice = on_notice;
 	callbacks.is_cancelled = on_is_cancelled;
 	callbacks.on_tool_turn = on_tool_turn;
+	callbacks.on_thinking = on_thinking;
 	memset(&result, 0, sizeof result);
 
 	if (api->tools && api->iface->supports_tools)

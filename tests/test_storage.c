@@ -194,7 +194,37 @@ static void test_newer_schema_rejected(void)
 	raw_exec("PRAGMA user_version = 99");
 	CHECK(cgtp_storage_open(DB_PATH, &st, err, sizeof err) == CGTP_ERR_STORAGE);
 	CHECK(st == NULL && strstr(err, "newer version") != NULL);
-	raw_exec("PRAGMA user_version = 3");
+	raw_exec("PRAGMA user_version = 4");
+}
+
+static void test_summary(void)
+{
+	cgtp_storage *st = NULL;
+	cgtp_conversation *conv = cgtp_conversation_new("m");
+	cgtp_conversation *back = NULL;
+	char err[256];
+
+	CHECK(cgtp_storage_open(DB_PATH, &st, err, sizeof err) == CGTP_OK);
+	if (!st)
+		return;
+	cgtp_conversation_add(conv, msg(CGTP_ROLE_USER, "a", 1));
+	cgtp_conversation_add(conv, msg(CGTP_ROLE_ASSISTANT, "b", 2));
+	cgtp_conversation_add(conv, msg(CGTP_ROLE_USER, "c", 3));
+	CHECK(cgtp_conversation_set_summary(conv, "a then b", 2) == CGTP_OK);
+	CHECK(cgtp_storage_save(st, conv) == CGTP_OK);
+	CHECK(cgtp_storage_load(st, conv->id, &back) == CGTP_OK);
+	CHECK(back && back->summary_upto == 2 && strcmp(back->summary, "a then b") == 0);
+	cgtp_conversation_free(back);
+
+	/* Deleting a summarised message moves the boundary with it. */
+	CHECK(cgtp_storage_edit_message(st, conv->id, conv->messages[0]->id, NULL, 0, 4) == CGTP_OK);
+	cgtp_conversation_remove(conv, 0);
+	CHECK(conv->summary_upto == 1);
+	CHECK(cgtp_storage_load(st, conv->id, &back) == CGTP_OK);
+	CHECK(back && back->count == 2 && back->summary_upto == 1);
+	cgtp_conversation_free(back);
+	cgtp_conversation_free(conv);
+	cgtp_storage_close(st);
 }
 
 static void test_settings(void)
@@ -292,6 +322,7 @@ int main(void)
 	test_newer_schema_rejected();
 	test_migration_draft_and_edit();
 	test_settings();
+	test_summary();
 	remove(DB_PATH);
 
 	if (failures) {

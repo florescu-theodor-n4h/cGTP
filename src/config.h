@@ -54,6 +54,8 @@ typedef struct cgtp_config {
 	char *tool_interp_perl;
 	char *tool_shell;
 	int tool_timeout;         /* seconds */
+	int thinking_budget;      /* extended thinking tokens, 0: off */
+	int session_tools;        /* summary, alerts, stop and subtask tools */
 	char *tool_modules;       /* comma separated module names, NULL: none */
 	/* Lines "<module>.<key>=<value>", passed on to the tool modules. */
 	char **extra_keys;

@@ -22,6 +22,7 @@ extern "C" {
 typedef enum cgtp_api_event_type {
 	CGTP_API_EV_TEXT = 1,   /* text: assistant text chunk */
 	CGTP_API_EV_NOTICE,     /* text: progress message (e.g. retrying) */
+	CGTP_API_EV_THINKING,   /* text: extended thinking chunk */
 	CGTP_API_EV_APPROVAL,   /* text: what the user must allow or deny */
 	CGTP_API_EV_DONE,       /* result: finished successfully */
 	CGTP_API_EV_ERROR       /* result: failed or cancelled (terminal) */

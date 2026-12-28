@@ -19,10 +19,19 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("content-length", 0)))
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
         seen[self.path] = seen.get(self.path, 0) + 1
         if self.path == "/drop2" and seen[self.path] <= 2:
             self.close_connection = True
+            return
+        if self.path == "/nothink" and b'"thinking"' in body:
+            error = json.dumps({"type": "error", "error": {
+                "type": "invalid_request_error", "message": "thinking is not supported"}}).encode()
+            self.send_response(400)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(error)))
+            self.end_headers()
+            self.wfile.write(error)
             return
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")

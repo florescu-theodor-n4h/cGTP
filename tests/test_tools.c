@@ -14,6 +14,7 @@
 #include "mcp.h"
 #include "message.h"
 #include "sandbox.h"
+#include "session.h"
 
 static int failures;
 
@@ -221,6 +222,75 @@ static void test_tool_loop(void)
 	cgtp_api_free(api);
 }
 
+static cgtp_err send_helper(cgtp_provider *p, const cgtp_chat_request *req,
+                            const cgtp_provider_callbacks *cb, cgtp_provider_result *res)
+{
+	(void)p;
+	memset(res, 0, sizeof *res);
+	CHECK(req->count == 1 && req->tool_count == 0 && req->system_prompt);
+	cb->on_text(cb->userdata, "helper says: ", 13);
+	cb->on_text(cb->userdata, req->messages[0].text, req->messages[0].len);
+	return CGTP_OK;
+}
+
+static int session_call(const cgtp_tool_host *h, const char *name, const char *input, char *out,
+                        size_t cap)
+{
+	cgtp_buf buf;
+	int is_error = 1;
+
+	cgtp_buf_init(&buf);
+	CHECK(h->call(h->self, name, input, NULL, NULL, &buf, &is_error) == CGTP_OK);
+	snprintf(out, cap, "%s", buf.data ? buf.data : "");
+	cgtp_buf_free(&buf);
+	return is_error;
+}
+
+static void test_session(void)
+{
+	cgtp_provider_iface iface = { 0 };
+	cgtp_session *s = NULL;
+	const cgtp_tool_host *h;
+	cgtp_session_action a;
+	size_t count = 0;
+	char out[256];
+	int dummy = 0;
+
+	iface.send = send_helper;
+	CHECK(cgtp_session_new(&iface, (cgtp_provider *)&dummy, &s) == CGTP_OK);
+	if (!s)
+		return;
+	h = cgtp_session_host(s);
+	CHECK(h->prepare(h->self, NULL, NULL, NULL, NULL, &count) && count == 5);
+
+	CHECK(!session_call(h, "alert_user",
+	                    "{\"level\":\"emergency\",\"preset\":\"crisis\",\"sound\":\"alarm\","
+	                    "\"message\":\"Gas\\u001b[2J leak\"}", out, sizeof out));
+	CHECK(cgtp_session_poll(s, &a) && a.kind == CGTP_SESSION_ALERT &&
+	      a.level == CGTP_ALERT_EMERGENCY && strcmp(a.sound, "alarm") == 0);
+	CHECK(strstr(a.text, "emergency services") && strstr(a.text, "Gas [2J leak"));
+	CHECK(session_call(h, "alert_user", "{\"level\":\"emergency\",\"message\":\"again\"}", out,
+	                   sizeof out) && strstr(out, "too many"));
+	CHECK(session_call(h, "alert_user", "{\"level\":\"info\"}", out, sizeof out));
+	CHECK(!session_call(h, "alert_user", "{\"level\":\"info\",\"message\":\"x\",\"sound\":\"rm\"}",
+	                    out, sizeof out));
+	CHECK(cgtp_session_poll(s, &a) && strcmp(a.sound, "none") == 0);
+	CHECK(session_call(h, "alert_user", "{\"level\":\"info\",\"message\":\"y\"}", out, sizeof out));
+
+	CHECK(!session_call(h, "suggest_delete", "{\"reason\":\"secrets\"}", out, sizeof out) &&
+	      strstr(out, "only they"));
+	CHECK(cgtp_session_poll(s, &a) && a.kind == CGTP_SESSION_DELETE && strcmp(a.text, "secrets") == 0);
+	CHECK(!session_call(h, "request_summary", "{}", out, sizeof out));
+	CHECK(cgtp_session_poll(s, &a) && a.kind == CGTP_SESSION_SUMMARY);
+	CHECK(!cgtp_session_poll(s, &a));
+
+	CHECK(!session_call(h, "subtask", "{\"instructions\":\"add 2+2\"}", out, sizeof out) &&
+	      strcmp(out, "helper says: add 2+2") == 0);
+	CHECK(session_call(h, "subtask", "{}", out, sizeof out));
+	CHECK(cgtp_session_preset("break") && !cgtp_session_preset("nope"));
+	cgtp_session_free(s);
+}
+
 int main(int argc, char **argv)
 {
 	test_splice_and_json();
@@ -228,5 +298,6 @@ int main(int argc, char **argv)
 	if (argc > 1)
 		test_mcp(argv[1]);
 	test_tool_loop();
+	test_session();
 	return failures ? 1 : 0;
 }

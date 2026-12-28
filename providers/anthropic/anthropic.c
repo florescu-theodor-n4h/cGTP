@@ -28,6 +28,7 @@ struct cgtp_provider {
 	char *base_url;
 	int max_tokens;
 	int streaming;
+	int thinking; /* budget in tokens, 0: off */
 };
 
 struct send_ctx {
@@ -122,6 +123,16 @@ static cgtp_err anthropic_set_model(cgtp_provider *p, const char *model)
 	return CGTP_OK;
 }
 
+static cgtp_err anthropic_set_thinking(cgtp_provider *p, int budget)
+{
+	if (budget < 0)
+		return CGTP_ERR_INVALID;
+	mtx_lock(&p->lock);
+	p->thinking = budget;
+	mtx_unlock(&p->lock);
+	return CGTP_OK;
+}
+
 static cgtp_err anthropic_create(const cgtp_provider_config *config, cgtp_provider **out)
 {
 	cgtp_provider *p;
@@ -147,6 +158,7 @@ static cgtp_err anthropic_create(const cgtp_provider_config *config, cgtp_provid
 	}
 	p->max_tokens = config->max_tokens;
 	p->streaming = config->streaming;
+	p->thinking = config->thinking_budget;
 	p->model = dup_string(config->model && *config->model ? config->model : CGTP_ANTHROPIC_DEFAULT_MODEL);
 	p->base_url = dup_string(config->base_url && *config->base_url ? config->base_url :
 	                         CGTP_ANTHROPIC_DEFAULT_URL);
@@ -202,7 +214,8 @@ static int is_cancelled(const cgtp_provider_callbacks *callbacks)
 /* Request body                                                       */
 /* ------------------------------------------------------------------ */
 
-static cgtp_err build_body(const char *model, int max_tokens, int streaming, const char *system,
+static cgtp_err build_body(const char *model, int max_tokens, int streaming, int thinking,
+                           const char *system,
                            const cgtp_chat_request *req, cgtp_buf *out)
 {
 	char num[32];
@@ -219,6 +232,14 @@ static cgtp_err build_body(const char *model, int max_tokens, int streaming, con
 	}
 	if (err == CGTP_OK)
 		err = cgtp_buf_append_str(out, streaming ? ",\"stream\":true" : ",\"stream\":false");
+	/* The API wants at least 1024 thinking tokens, and fewer than max_tokens. */
+	if (err == CGTP_OK && thinking >= 1024 && thinking < max_tokens) {
+		char think[96];
+
+		snprintf(think, sizeof think, ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":%d}",
+		         thinking);
+		err = cgtp_buf_append_str(out, think);
+	}
 	if (err == CGTP_OK && system && *system) {
 		err = cgtp_buf_append_str(out, ",\"system\":");
 		if (err == CGTP_OK)
@@ -342,6 +363,10 @@ static int on_sse_event(void *userdata, const cgtp_sse_event *ev)
 		if (dtype && strcmp(dtype, "text_delta") == 0 && text && len > 0) {
 			ctx->emitted_text = 1;
 			ctx->callbacks->on_text(ctx->callbacks->userdata, text, len);
+		} else if (dtype && strcmp(dtype, "thinking_delta") == 0 && ctx->callbacks->on_thinking) {
+			text = cgtp_json_string(cgtp_json_get(delta, "thinking"), &len);
+			if (text && len > 0)
+				ctx->callbacks->on_thinking(ctx->callbacks->userdata, text, len);
 		}
 	} else if (strcmp(type, "message_start") == 0) {
 		const cgtp_json *usage = cgtp_json_get(cgtp_json_get(root, "message"), "usage");
@@ -596,6 +621,7 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 	char *system = NULL;
 	int max_tokens;
 	int streaming;
+	int thinking;
 	cgtp_buf body;
 	cgtp_err err;
 	int attempt;
@@ -614,6 +640,7 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 	         (p->system_prompt ? dup_string(p->system_prompt) : NULL);
 	max_tokens = p->max_tokens;
 	streaming = p->streaming;
+	thinking = p->thinking;
 	mtx_unlock(&p->lock);
 
 	if (!model || !url) {
@@ -627,7 +654,7 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 		            NULL, NULL);
 		goto out;
 	}
-	err = build_body(model, max_tokens, streaming, system, req, &body);
+	err = build_body(model, max_tokens, streaming, thinking, system, req, &body);
 	if (err != CGTP_OK) {
 		set_message(res, err == CGTP_ERR_INVALID ? "There is no message to send" :
 		            "Could not build the request", NULL, NULL);
@@ -657,6 +684,26 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 				callbacks->on_notice(callbacks->userdata, notice);
 			}
 			sleep_cancellable(callbacks, wait);
+			continue;
+		}
+		/* Thinking is optional: a model or account without it must not block chat. */
+		if (err == CGTP_ERR_HTTP && res->http_status == 400 && thinking && !emitted) {
+			char notice[700];
+
+			thinking = 0;
+			mtx_lock(&p->lock);
+			p->thinking = 0;
+			mtx_unlock(&p->lock);
+			if (callbacks->on_notice) {
+				snprintf(notice, sizeof notice,
+				         "Extended thinking was rejected and is now off (/think on to retry). %s",
+				         res->message);
+				callbacks->on_notice(callbacks->userdata, notice);
+			}
+			cgtp_buf_reset(&body);
+			err = build_body(model, max_tokens, streaming, 0, system, req, &body);
+			if (err != CGTP_OK)
+				break;
 			continue;
 		}
 		break;
@@ -698,7 +745,8 @@ static const cgtp_provider_iface anthropic_iface = {
 	anthropic_set_model,
 	anthropic_send,
 	anthropic_cancel,
-	1
+	1,
+	anthropic_set_thinking
 };
 
 static const cgtp_module_info anthropic_info = {

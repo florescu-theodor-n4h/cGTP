@@ -104,6 +104,9 @@ static cgtp_err migrate(cgtp_storage *st)
 		err = exec(st, "ALTER TABLE conversations ADD COLUMN draft TEXT NOT NULL DEFAULT ''");
 	if (err == CGTP_OK && version < 3)
 		err = exec(st, "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+	if (err == CGTP_OK && version < 4)
+		err = exec(st, "ALTER TABLE conversations ADD COLUMN summary TEXT NOT NULL DEFAULT '';"
+		               "ALTER TABLE conversations ADD COLUMN summary_last_id INTEGER NOT NULL DEFAULT 0");
 	if (err == CGTP_OK) {
 		char pragma[64];
 
@@ -300,6 +303,28 @@ cgtp_err cgtp_storage_save(cgtp_storage *st, cgtp_conversation *conv)
 	sqlite3_finalize(stmt);
 	stmt = NULL;
 
+	/* The summary boundary is a message id, so later deletions keep it right. */
+	err = prepare(st, "UPDATE conversations SET summary=?, summary_last_id=? WHERE id=?", &stmt);
+	if (err != CGTP_OK)
+		goto rollback;
+	{
+		int64_t last = 0;
+
+		if (conv->summary_upto > 0 && conv->summary_upto <= conv->count) {
+			size_t k = conv->summary_upto - 1;
+
+			last = conv->messages[k]->id ? conv->messages[k]->id : new_ids[k];
+		}
+		sqlite3_bind_text(stmt, 1, conv->summary && last ? conv->summary : "", -1, SQLITE_STATIC);
+		sqlite3_bind_int64(stmt, 2, (sqlite3_int64)last);
+		sqlite3_bind_int64(stmt, 3, (sqlite3_int64)conv_id);
+	}
+	err = step_done(st, stmt, "saving the summary");
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (err != CGTP_OK)
+		goto rollback;
+
 	err = tx_commit(st);
 	if (err != CGTP_OK)
 		goto out;
@@ -324,6 +349,9 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 {
 	sqlite3_stmt *stmt = NULL;
 	cgtp_conversation *conv = NULL;
+	char *summary = NULL;
+	int64_t summary_last = 0;
+	size_t upto = 0;
 	cgtp_err err;
 
 	if (!st || !out)
@@ -334,8 +362,8 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 	if (err != CGTP_OK)
 		return err;
 
-	err = prepare(st, "SELECT title, model, created_at, updated_at, draft FROM conversations WHERE id=?",
-	              &stmt);
+	err = prepare(st, "SELECT title, model, created_at, updated_at, draft, summary, summary_last_id"
+	                  " FROM conversations WHERE id=?", &stmt);
 	if (err != CGTP_OK)
 		goto out;
 	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
@@ -357,6 +385,17 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 	conv->id = id;
 	conv->created = (time_t)sqlite3_column_int64(stmt, 2);
 	conv->updated = (time_t)sqlite3_column_int64(stmt, 3);
+	summary_last = sqlite3_column_int64(stmt, 6);
+	if (summary_last > 0) {
+		const char *s = (const char *)sqlite3_column_text(stmt, 5);
+
+		summary = malloc(strlen(s ? s : "") + 1);
+		if (!summary) {
+			err = CGTP_ERR_NOMEM;
+			goto out;
+		}
+		strcpy(summary, s ? s : "");
+	}
 	sqlite3_finalize(stmt);
 	stmt = NULL;
 
@@ -387,6 +426,12 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 			err = CGTP_ERR_NOMEM;
 			goto out;
 		}
+		if (msg->id <= summary_last)
+			upto = conv->count;
+	}
+	if (summary && upto > 0 && cgtp_conversation_set_summary(conv, summary, upto) != CGTP_OK) {
+		err = CGTP_ERR_NOMEM;
+		goto out;
 	}
 	/* A chat saved only for its draft still wants a title later. */
 	conv->title_set = strcmp(conv->title, CGTP_DEFAULT_TITLE) != 0;
@@ -398,6 +443,7 @@ out:
 		sqlite3_finalize(stmt);
 	sqlite3_exec(st->db, "ROLLBACK", NULL, NULL, NULL);
 	cgtp_conversation_free(conv);
+	free(summary);
 	return err;
 }
 

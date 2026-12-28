@@ -565,6 +565,20 @@ static void x_suspend(cgtp_tui *tui)
 	XFlush(tui->display);
 }
 
+static void x_alert(cgtp_tui *tui, int level, const char *sound, const char *text)
+{
+	int times = !sound || strcmp(sound, "none") == 0 ? 0 : strcmp(sound, "alarm") == 0 ? 5 :
+	            strcmp(sound, "chime") == 0 ? 2 : 1;
+	int i;
+
+	for (i = 0; i < times; i++)
+		XBell(tui->display, 0);
+	if (level >= 2)
+		XMapRaised(tui->display, XtWindow(tui->shell));
+	XFlush(tui->display);
+	x_set_notice(tui, text);
+}
+
 static const cgtp_tui_iface x_iface = {
 	x_open,
 	x_close,
@@ -582,7 +596,8 @@ static const cgtp_tui_iface x_iface = {
 	x_set_draft,
 	x_get_view,
 	x_set_view,
-	x_suspend
+	x_suspend,
+	x_alert
 };
 
 static const cgtp_module_info x_info = {

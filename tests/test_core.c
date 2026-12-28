@@ -272,12 +272,12 @@ static void test_provider_interface(void)
 	cgtp_loader *loader = NULL;
 	cgtp_module *module = NULL;
 	const cgtp_provider_iface *iface;
-	cgtp_provider_config config = { NULL, "test-model", 128, "be brief", NULL, 1 };
+	cgtp_provider_config config = { NULL, "test-model", 128, "be brief", NULL, 1, 0 };
 	cgtp_provider *provider = NULL;
 	cgtp_chat_message message = { "user", "hello", 5, NULL };
 	cgtp_chat_request request = { &message, 1, NULL, NULL, 0 };
 	struct sink sink = { 0, 0 };
-	cgtp_provider_callbacks callbacks = { &sink, on_text, NULL, is_cancelled_cb, NULL };
+	cgtp_provider_callbacks callbacks = { &sink, on_text, NULL, is_cancelled_cb, NULL, NULL };
 	cgtp_provider_result result;
 
 	CHECK(cgtp_loader_new(NULL, &loader) == CGTP_OK);
@@ -379,7 +379,7 @@ static void fake_cancel(cgtp_provider *p)
 }
 
 static const cgtp_provider_iface fake_iface = {
-	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel, 0
+	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel, 0, NULL
 };
 
 static cgtp_api_event *wait_event(cgtp_api *api)

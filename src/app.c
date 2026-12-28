@@ -21,6 +21,7 @@
 #include "provider.h"
 #include "storage.h"
 #include "tools.h"
+#include "session.h"
 #include "tui.h"
 
 #define POLL_IDLE_MS 100
@@ -28,6 +29,7 @@
 #define SHUTDOWN_WAIT_MS 5000
 #define DRAFT_SAVE_SECONDS 2
 #define MAX_TOOLSETS 8
+#define SUMMARY_HINT_TOKENS 100000
 
 struct app {
 	cgtp_loader *loader;
@@ -53,6 +55,12 @@ struct app {
 	unsigned generation;
 	int quit;
 	int interrupted; /* the last reply was cut off and can be resumed */
+	cgtp_session *session;     /* NULL when session tools are off */
+	int summarizing;           /* the running request writes a summary */
+	size_t summary_upto;       /* messages the running summary covers */
+	cgtp_buf summary_text;
+	int summary_wanted;        /* the model asked for one; made when idle */
+	int thinking_open;         /* the last UI message is thinking text */
 	time_t draft_saved;
 	cgtp_ui_view saved_view;
 	int64_t saved_view_conv; /* -1 before the first save */
@@ -110,17 +118,33 @@ static void info(struct app *app, const char *text)
 	app->ui->add_message(app->tui, CGTP_UI_INFO, text, strlen(text), time(NULL));
 }
 
+static void show_summary(struct app *app)
+{
+	cgtp_buf b;
+
+	cgtp_buf_init(&b);
+	if (cgtp_buf_append_str(&b, "**Summary** (sent instead of the messages above)\n\n") == CGTP_OK &&
+	    cgtp_buf_append_str(&b, app->conv->summary) == CGTP_OK)
+		app->ui->add_message(app->tui, CGTP_UI_INFO, b.data, b.len, app->conv->updated);
+	cgtp_buf_free(&b);
+}
+
 static void show_conversation(struct app *app)
 {
 	size_t i;
 
 	app->ui->clear_messages(app->tui);
 	app->ui->set_notice(app->tui, NULL);
-	for (i = 0; i < app->conv->count; i++) {
-		const cgtp_message *m = app->conv->messages[i];
-
-		app->ui->add_message(app->tui, m->role == CGTP_ROLE_USER ? CGTP_UI_USER : CGTP_UI_ASSISTANT,
-		                     m->text, m->len, m->timestamp);
+	for (i = 0; i <= app->conv->count; i++) {
+		if (i == app->conv->summary_upto && i > 0 && *app->conv->summary)
+			show_summary(app);
+		if (i == app->conv->count)
+			break;
+		app->ui->add_message(app->tui,
+		                     app->conv->messages[i]->role == CGTP_ROLE_USER ? CGTP_UI_USER :
+		                     CGTP_UI_ASSISTANT,
+		                     app->conv->messages[i]->text, app->conv->messages[i]->len,
+		                     app->conv->messages[i]->timestamp);
 	}
 	update_status(app, NULL);
 }
@@ -305,7 +329,24 @@ static void start_request(struct app *app, int resume)
 		msgs[0].len = strlen(composed);
 		count = 1;
 	} else {
-		for (i = 0; i < app->conv->count; i++) {
+		size_t first = 0;
+
+		/* Summarised messages are replaced by their summary. */
+		if (*app->conv->summary && app->conv->summary_upto < app->conv->count) {
+			composed = malloc(strlen(app->conv->summary) + 64);
+			if (!composed) {
+				free(msgs);
+				notice(app, "Error: out of memory");
+				return;
+			}
+			sprintf(composed, "Summary of our earlier conversation:\n\n%s", app->conv->summary);
+			msgs[0].role = "user";
+			msgs[0].text = composed;
+			msgs[0].len = strlen(composed);
+			count = 1;
+			first = app->conv->summary_upto;
+		}
+		for (i = first; i < app->conv->count; i++) {
 			/* Deletions can leave a reply first, which the API may reject. */
 			if (count == 0 && app->conv->messages[i]->role != CGTP_ROLE_USER)
 				continue;
@@ -382,8 +423,42 @@ static void finish_pending(struct app *app)
 		       cgtp_storage_errmsg(app->store));
 }
 
+static void on_api_thinking(struct app *app, const cgtp_api_event *ev)
+{
+	if (app->summarizing)
+		return;
+	if (!app->thinking_open) {
+		cgtp_buf b;
+
+		cgtp_buf_init(&b);
+		if (cgtp_buf_append_str(&b, "_Thinking:_ ") == CGTP_OK &&
+		    cgtp_buf_append(&b, ev->text, ev->len) == CGTP_OK)
+			app->ui->add_message(app->tui, CGTP_UI_INFO, b.data, b.len, time(NULL));
+		cgtp_buf_free(&b);
+		app->thinking_open = 1;
+	} else {
+		app->ui->append_to_last(app->tui, ev->text, ev->len);
+	}
+}
+
 static void on_api_text(struct app *app, const cgtp_api_event *ev)
 {
+	if (app->summarizing) {
+		if (cgtp_buf_append(&app->summary_text, ev->text, ev->len) != CGTP_OK)
+			notice(app, "Error: out of memory while summarising");
+		return;
+	}
+	/* Text after a thinking block continues in a new UI message. */
+	if (app->pending && app->thinking_open) {
+		if (cgtp_message_append(app->pending, ev->text, ev->len) != CGTP_OK) {
+			notice(app, "Error: out of memory");
+			return;
+		}
+		app->ui->add_message(app->tui, CGTP_UI_ASSISTANT, ev->text, ev->len, time(NULL));
+		app->thinking_open = 0;
+		return;
+	}
+	app->thinking_open = 0;
 	if (!app->pending) {
 		app->pending = cgtp_message_new(CGTP_ROLE_ASSISTANT, ev->text, ev->len, time(NULL));
 		if (!app->pending) {
@@ -401,11 +476,44 @@ static void on_api_text(struct app *app, const cgtp_api_event *ev)
 	}
 }
 
+static void start_summary(struct app *app);
+
+static void on_summary_done(struct app *app, const cgtp_api_event *ev)
+{
+	const cgtp_provider_result *res = &ev->result;
+
+	app->summarizing = 0;
+	app->awaiting = 0;
+	app->ui->set_busy(app->tui, 0);
+	cgtp_api_set_tools(app->api, cgtp_tools_host(app->tools));
+	if (ev->type != CGTP_API_EV_DONE || app->summary_text.len == 0) {
+		notice(app, "The summary could not be made: %s",
+		       res->message[0] ? res->message : "no text came back");
+	} else if (app->summary_upto > app->conv->count ||
+	           cgtp_conversation_set_summary(app->conv, app->summary_text.data,
+	                                         app->summary_upto) != CGTP_OK) {
+		notice(app, "Error: the summary could not be kept");
+	} else {
+		persist(app);
+		show_conversation(app);
+		notice(app, "Summary saved: the %zu earlier messages stay here but are no longer sent.",
+		       app->summary_upto);
+	}
+	cgtp_buf_free(&app->summary_text);
+	update_status(app, NULL);
+}
+
 static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 {
 	const cgtp_provider_result *res = &ev->result;
 	char extra[96] = "";
 	int partial = app->pending && app->pending->len > 0;
+
+	if (app->summarizing) {
+		on_summary_done(app, ev);
+		return;
+	}
+	app->thinking_open = 0;
 
 	app->awaiting = 0;
 	app->ui->ask_approval(app->tui, NULL, NULL);
@@ -445,6 +553,97 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 	}
 	persist(app);
 	refresh_list(app);
+	if (ev->type == CGTP_API_EV_DONE && res->input_tokens > SUMMARY_HINT_TOKENS && !app->summary_wanted)
+		notice(app, "This conversation is long (%ld input tokens). /summarize keeps it focused "
+		            "and cheaper.", res->input_tokens);
+	if (app->summary_wanted) {
+		app->summary_wanted = 0;
+		start_summary(app);
+	}
+}
+
+/* Asks the model for a summary of everything not yet summarised. */
+static void start_summary(struct app *app)
+{
+	static const char ask[] =
+		"Write a summary of our conversation so far that lets us continue it without the "
+		"original messages: the goal, decisions, facts, code that matters (verbatim if short), "
+		"and open questions. Only the summary, no preamble.";
+	cgtp_chat_message *msgs;
+	size_t count = 0;
+	size_t i;
+	cgtp_err err;
+
+	if (app->awaiting) {
+		app->summary_wanted = 1;
+		return;
+	}
+	if (app->conv->count < 2 || app->conv->count - app->conv->summary_upto < 2) {
+		notice(app, "There is not enough new conversation to summarise.");
+		return;
+	}
+	msgs = calloc(app->conv->count + 2, sizeof *msgs);
+	if (!msgs) {
+		notice(app, "Error: out of memory");
+		return;
+	}
+	if (*app->conv->summary) {
+		msgs[count].role = "user";
+		msgs[count].text = app->conv->summary;
+		msgs[count++].len = strlen(app->conv->summary);
+	}
+	for (i = app->conv->summary_upto; i < app->conv->count; i++) {
+		if (count == 0 && app->conv->messages[i]->role != CGTP_ROLE_USER)
+			continue;
+		msgs[count].role = cgtp_role_name(app->conv->messages[i]->role);
+		msgs[count].text = app->conv->messages[i]->text;
+		msgs[count++].len = app->conv->messages[i]->len;
+	}
+	msgs[count].role = "user";
+	msgs[count].text = ask;
+	msgs[count++].len = sizeof ask - 1;
+	/* A summary request must not wander off into tool use. */
+	cgtp_api_set_tools(app->api, NULL);
+	err = cgtp_api_submit(app->api, msgs, count, NULL, &app->generation);
+	free(msgs);
+	if (err != CGTP_OK) {
+		cgtp_api_set_tools(app->api, cgtp_tools_host(app->tools));
+		notice(app, "Error: could not start the summary: %s", cgtp_strerror(err));
+		return;
+	}
+	cgtp_buf_init(&app->summary_text);
+	app->summarizing = 1;
+	app->summary_upto = app->conv->count;
+	app->awaiting = 1;
+	app->ui->set_busy(app->tui, 1);
+	update_status(app, "summarising");
+}
+
+/* Carries out what the model asked for through the session tools. */
+static void drain_session(struct app *app)
+{
+	cgtp_session_action a;
+
+	while (cgtp_session_poll(app->session, &a)) {
+		switch (a.kind) {
+		case CGTP_SESSION_SUMMARY:
+			app->summary_wanted = 1;
+			break;
+		case CGTP_SESSION_ALERT:
+			app->ui->alert(app->tui, (int)a.level, a.sound, a.text);
+			break;
+		case CGTP_SESSION_STOP:
+			if (app->awaiting)
+				cgtp_api_cancel(app->api);
+			notice(app, "The assistant stopped its reply%s%s", a.text[0] ? ": " : ".", a.text);
+			break;
+		case CGTP_SESSION_DELETE:
+			notice(app, "The assistant suggests deleting this conversation%s%s\n"
+			            "Type /delete if you agree; nothing happens otherwise.",
+			       a.text[0] ? ": " : ".", a.text);
+			break;
+		}
+	}
 }
 
 static void drain_api(struct app *app)
@@ -456,6 +655,9 @@ static void drain_api(struct app *app)
 			switch (ev->type) {
 			case CGTP_API_EV_TEXT:
 				on_api_text(app, ev);
+				break;
+			case CGTP_API_EV_THINKING:
+				on_api_thinking(app, ev);
 				break;
 			case CGTP_API_EV_NOTICE:
 				notice(app, "%s", ev->text ? ev->text : "");
@@ -640,6 +842,21 @@ static void handle_command(struct app *app, const char *line)
 			start_request(app, 1);
 		else
 			notice(app, "Nothing to retry: the last reply is complete. Use /continue to extend it.");
+	} else if (strcmp(cmd, "/summarize") == 0 || strcmp(cmd, "/summarise") == 0) {
+		start_summary(app);
+	} else if (strcmp(cmd, "/think") == 0) {
+		long budget = strcmp(arg, "off") == 0 ? 0 :
+		              strncmp(arg, "on", 2) == 0 ? (arg[2] ? strtol(arg + 3, NULL, 10) : 4096) : -1;
+
+		if (budget < 0 || (budget > 0 && (budget < 1024 || budget >= app->cfg.max_tokens)))
+			notice(app, "Usage: /think on [BUDGET] or /think off; the budget must be at least "
+			            "1024 and below max_tokens (%d).", app->cfg.max_tokens);
+		else if (app->provider_iface->set_thinking(app->provider, (int)budget) != CGTP_OK)
+			notice(app, "This provider has no extended thinking.");
+		else if (budget)
+			notice(app, "Extended thinking on (%ld tokens).", budget);
+		else
+			notice(app, "Extended thinking off.");
 	} else if (strcmp(cmd, "/save") == 0 || strcmp(cmd, "/save!") == 0) {
 		if (!*arg)
 			notice(app, "Usage: /save FILE (.md, .rtf or text; /save! overwrites)");
@@ -840,6 +1057,7 @@ static int open_provider(struct app *app)
 	pc.system_prompt = app->cfg.system_prompt;
 	pc.base_url = app->cfg.base_url;
 	pc.streaming = app->cfg.streaming;
+	pc.thinking_budget = app->cfg.thinking_budget < app->cfg.max_tokens ? app->cfg.thinking_budget : 0;
 	err = app->provider_iface->create(&pc, &app->provider);
 	if (err != CGTP_OK) {
 		fprintf(stderr, "cgtp: cannot initialise provider: %s\n",
@@ -887,7 +1105,7 @@ static cgtp_err open_tools(struct app *app)
 	o.interp_perl = app->cfg.tool_interp_perl;
 	o.shell = app->cfg.tool_shell;
 	o.timeout_seconds = app->cfg.tool_timeout;
-	o.keep_empty = app->cfg.tool_modules && *app->cfg.tool_modules;
+	o.keep_empty = (app->cfg.tool_modules && *app->cfg.tool_modules) || app->cfg.session_tools;
 	return cgtp_tools_new(&o, &app->tools);
 }
 
@@ -1053,6 +1271,16 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		fprintf(stderr, "cgtp: cannot set up tools: %s\n", cgtp_strerror(err));
 		goto out;
 	}
+	/* Added before the modules, so none of them can take these names. */
+	if (app.cfg.session_tools && app.tools) {
+		err = cgtp_session_new(app.provider_iface, app.provider, &app.session);
+		if (err == CGTP_OK)
+			err = cgtp_tools_add_host(app.tools, cgtp_session_host(app.session));
+		if (err != CGTP_OK) {
+			fprintf(stderr, "cgtp: cannot set up session tools: %s\n", cgtp_strerror(err));
+			goto out;
+		}
+	}
 	if (open_toolsets(&app) != 0)
 		goto out;
 	cgtp_api_set_tools(app.api, cgtp_tools_host(app.tools));
@@ -1114,7 +1342,12 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		             "or use /model NAME.");
 
 	while (!app.quit) {
+		drain_session(&app);
 		drain_api(&app);
+		if (app.summary_wanted && !app.awaiting) {
+			app.summary_wanted = 0;
+			start_summary(&app);
+		}
 		if (app.ui->poll(app.tui, app.awaiting ? POLL_BUSY_MS : POLL_IDLE_MS, &ev))
 			handle_event(&app, &ev);
 		else if (!app.awaiting && time(NULL) - app.draft_saved >= DRAFT_SAVE_SECONDS)
@@ -1128,6 +1361,8 @@ out:
 		app.ui->close(app.tui);
 	cgtp_api_free(app.api);
 	cgtp_tools_free(app.tools);
+	cgtp_session_free(app.session);
+	cgtp_buf_free(&app.summary_text);
 	close_toolsets(&app);
 	free(app.context);
 	if (app.provider)

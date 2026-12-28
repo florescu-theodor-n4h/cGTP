@@ -21,6 +21,8 @@ typedef struct cgtp_conversation {
 	char *title;
 	char *model;      /* model of this chat, empty: the configured one */
 	char *draft;      /* unsent prompt text, may be empty */
+	char *summary;    /* summary of the first `summary_upto` messages, may be empty */
+	size_t summary_upto;
 	time_t created;
 	time_t updated;
 	cgtp_message **messages;
@@ -41,6 +43,9 @@ CGTP_API void cgtp_conversation_clear(cgtp_conversation *conv);
 CGTP_API cgtp_err cgtp_conversation_set_title(cgtp_conversation *conv, const char *title);
 CGTP_API cgtp_err cgtp_conversation_set_model(cgtp_conversation *conv, const char *model);
 CGTP_API cgtp_err cgtp_conversation_set_draft(cgtp_conversation *conv, const char *draft);
+/* Replaces the summary that stands in for the first `upto` messages. */
+CGTP_API cgtp_err cgtp_conversation_set_summary(cgtp_conversation *conv, const char *summary,
+                                                size_t upto);
 /* Derives the title from the first line of `text` unless already titled. */
 CGTP_API cgtp_err cgtp_conversation_auto_title(cgtp_conversation *conv, const char *text, size_t len);
 CGTP_API cgtp_message *cgtp_conversation_last(const cgtp_conversation *conv);
