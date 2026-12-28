@@ -161,6 +161,19 @@ int cgtp_sandbox_file_in(const char *dir, const char *path, char *resolved, size
 	return 1;
 }
 
+int cgtp_sandbox_file_under(const char *dir, const char *path, char *resolved, size_t resolved_cap)
+{
+	char real[PATH_MAX];
+	struct stat st;
+	size_t n = dir ? strlen(dir) : 0;
+
+	if (!dir || !path || !realpath(path, real) || strncmp(real, dir, n) != 0 || real[n] != '/' ||
+	    stat(real, &st) != 0 || !S_ISREG(st.st_mode) || strlen(real) >= resolved_cap)
+		return 0;
+	strcpy(resolved, real);
+	return 1;
+}
+
 cgtp_err cgtp_sandbox_check_paths(const char *launcher, char *resolved, size_t resolved_cap,
                                   char *dir, size_t dir_cap, char *reason, size_t reason_cap)
 {

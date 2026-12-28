@@ -68,6 +68,10 @@ CGTP_API cgtp_err cgtp_sandbox_trusted_dir(const char *path, char *resolved, siz
 CGTP_API int cgtp_sandbox_file_in(const char *dir, const char *path, char *resolved,
                                   size_t resolved_cap);
 
+/* Like cgtp_sandbox_file_in() at any depth below `dir`. */
+CGTP_API int cgtp_sandbox_file_under(const char *dir, const char *path, char *resolved,
+                                     size_t resolved_cap);
+
 #ifdef __cplusplus
 }
 #endif

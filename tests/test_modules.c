@@ -368,6 +368,108 @@ static void test_console(cgtp_loader *loader)
 	iface->destroy(h);
 }
 
+static int git_command(const cgtp_toolset_iface *iface, cgtp_tool_host *h, const char *args,
+                       const char *want)
+{
+	cgtp_buf reply;
+	int ok;
+
+	cgtp_buf_init(&reply);
+	ok = iface->command(h, args, &reply) == CGTP_OK && reply.data && strstr(reply.data, want);
+	if (!ok)
+		fprintf(stderr, "/git %s: %s\n", args, reply.data ? reply.data : "");
+	cgtp_buf_free(&reply);
+	return ok;
+}
+
+static void test_git(cgtp_loader *loader)
+{
+	char repo[1024];
+	char notes[1100];
+	char hook[1100];
+	char input[512];
+	char version[17] = "";
+	const char *keys[] = { "repo" };
+	const char *values[] = { repo };
+	cgtp_toolset_env env;
+	cgtp_module *mod = NULL;
+	const cgtp_toolset_iface *iface;
+	cgtp_tool_host *h = NULL;
+	char errbuf[256] = "";
+	char text[4096];
+	const char *v;
+	FILE *fp;
+	int previewed;
+
+	snprintf(repo, sizeof repo, "%s/repo", getenv("HOME"));
+	snprintf(notes, sizeof notes, "%s/notes.txt", repo);
+	snprintf(hook, sizeof hook, "%s/HOOK_RAN", getenv("HOME"));
+	fp = fopen(notes, "rb");
+	if (!fp) {
+		printf("git unavailable, git module test skipped\n");
+		return;
+	}
+	fclose(fp);
+	CHECK(cgtp_loader_open(loader, "tools_git", CGTP_MODULE_TOOLS, CGTP_TOOLSET_IFACE_VERSION,
+	                       &mod) == CGTP_OK);
+	if (!mod)
+		return;
+	iface = cgtp_module_iface(mod);
+	memset(&env, 0, sizeof env);
+	env.keys = keys;
+	env.values = values;
+	env.count = 1;
+	env.errbuf = errbuf;
+	env.errcap = sizeof errbuf;
+	CHECK(iface->create(&env, &h) == CGTP_OK);
+	if (!h) {
+		fprintf(stderr, "git: %s\n", errbuf);
+		return;
+	}
+	CHECK(use(h, "file_read", "{\"path\":\"notes.txt\"}", &previewed, text, sizeof text) &&
+	      strstr(text, "not shared"));
+	CHECK(git_command(iface, h, "share ../outside.hex", "Not a file"));
+	CHECK(git_command(iface, h, "share .git/HEAD", "Not a file"));
+	CHECK(git_command(iface, h, "share notes.txt", "Shared"));
+	CHECK(git_command(iface, h, "", "notes.txt"));
+
+	CHECK(!use(h, "file_read", "{\"path\":\"notes.txt\"}", &previewed, text, sizeof text) &&
+	      strstr(text, "first line"));
+	v = strstr(text, "version: ");
+	if (v)
+		memcpy(version, v + 9, 16);
+	/* The user edits the file meanwhile: the stale version is refused. */
+	fp = fopen(notes, "ab");
+	CHECK(fp && fputs("user line\n", fp) >= 0);
+	if (fp)
+		fclose(fp);
+	snprintf(input, sizeof input, "{\"path\":\"notes.txt\",\"content\":\"x\\n\",\"version\":\"%s\"}",
+	         version);
+	CHECK(use(h, "file_write", input, &previewed, text, sizeof text) && !previewed &&
+	      strstr(text, "changed since"));
+
+	CHECK(!use(h, "file_read", "{\"path\":\"notes.txt\"}", &previewed, text, sizeof text) &&
+	      strstr(text, "user line"));
+	v = strstr(text, "version: ");
+	if (v)
+		memcpy(version, v + 9, 16);
+	snprintf(input, sizeof input, "{\"path\":\"notes.txt\",\"content\":\"first line\\nuser line\\n"
+	         "assistant line\\n\",\"version\":\"%s\"}", version);
+	CHECK(!use(h, "file_write", input, &previewed, text, sizeof text) && previewed &&
+	      strstr(text, "+assistant line") && strstr(text, "Written"));
+	CHECK(!use(h, "git_status", "{}", &previewed, text, sizeof text) && strstr(text, "M notes.txt"));
+	CHECK(!use(h, "git_commit", "{\"message\":\"Add lines\"}", &previewed, text, sizeof text) &&
+	      previewed && strstr(text, "notes.txt") && strstr(text, "Add lines"));
+	CHECK(!use(h, "git_status", "{}", &previewed, text, sizeof text) && strstr(text, "(nothing)"));
+	fp = fopen(hook, "rb");
+	CHECK(fp == NULL);
+	if (fp)
+		fclose(fp);
+	CHECK(git_command(iface, h, "unshare notes.txt", "No longer"));
+	CHECK(use(h, "git_diff", "{}", &previewed, text, sizeof text) && strstr(text, "No files"));
+	iface->destroy(h);
+}
+
 static void test_pictures(cgtp_loader *loader)
 {
 	/* 2x2, 24 bit, bottom-up: red green / blue white. */
@@ -440,6 +542,8 @@ int main(int argc, char **argv)
 			test_gpio_plugins(loader, argv[1]);
 		if (argc > 1)
 			test_console(loader);
+		if (argc > 1)
+			test_git(loader);
 		test_pictures(loader);
 		cgtp_loader_free(loader);
 	}

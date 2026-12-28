@@ -19,6 +19,15 @@ console_mod = shared_module('cgtp_tools_console', 'console/console.c',
   install_dir: install_libdir,
   install_rpath: origin_rpath)
 
+# Files the user shares, edited together through git.
+git_mod = shared_module('cgtp_tools_git', 'git/git.c',
+  name_prefix: '',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, process_dep, sandbox_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
 # Learning algorithms in plain ISO C, and the tool module around them.
 mlcore_lib = shared_library('cgtp_mlcore', 'ml/learn.c',
   include_directories: inc,

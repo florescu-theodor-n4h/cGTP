@@ -48,7 +48,7 @@ test_modules = executable('test_modules', 'test_modules.c',
 test('modules', find_program('sh'),
   args: [files('test_modules.sh'), test_modules, files('fake_gpio.sh')],
   env: {'CGTP_MODULE_PATH': fs.parent(pictures_mod.full_path())},
-  depends: [pictures_mod, gpio_mod, console_mod])
+  depends: [pictures_mod, gpio_mod, console_mod, git_mod])
 
 test_tools = executable('test_tools', 'test_tools.c',
   include_directories: inc,
