@@ -11,6 +11,7 @@
 #include "sandbox.h"
 
 #define MAX_DEFS 72
+#define MAX_EXTRA 8
 #define OUTPUT_LIMIT 65536
 #define MCP_START_TIMEOUT_MS 120000
 
@@ -41,6 +42,11 @@ struct cgtp_tools {
 	cgtp_mcp *mcp;
 	int mcp_failed;
 	cgtp_tool_def defs[MAX_DEFS];
+	/* Hosts added by tool modules, and which host owns each offered tool. */
+	const cgtp_tool_host *extra[MAX_EXTRA];
+	size_t nextra;
+	const cgtp_tool_host *owner[MAX_DEFS];
+	size_t ndefs;
 };
 
 static char *dup_string(const char *s)
@@ -121,6 +127,29 @@ static void start_mcp(cgtp_tools *t, cgtp_cancel_fn cancelled, void *cancel_data
 	}
 }
 
+static int offered(const cgtp_tools *t, size_t n, const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (strcmp(t->defs[i].name, name) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+/* Owner of a tool offered by the last prepare(), NULL for built-in ones. */
+static const cgtp_tool_host *owner_of(const cgtp_tools *t, const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < t->ndefs; i++) {
+		if (strcmp(t->defs[i].name, name) == 0)
+			return t->owner[i];
+	}
+	return NULL;
+}
+
 static const cgtp_tool_def *prepare(void *self, cgtp_cancel_fn cancelled, void *cancel_data,
                                     cgtp_notice_fn notice, void *notice_data, size_t *count)
 {
@@ -153,6 +182,27 @@ static const cgtp_tool_def *prepare(void *self, cgtp_cancel_fn cancelled, void *
 		if (interp_of(remote[i].name) < 0)
 			t->defs[n++] = remote[i];
 	}
+	for (i = 0; i < n; i++)
+		t->owner[i] = NULL;
+	for (i = 0; i < t->nextra; i++) {
+		const cgtp_tool_host *h = t->extra[i];
+		size_t got = 0;
+		const cgtp_tool_def *defs = h->prepare(h->self, cancelled, cancel_data, notice,
+		                                       notice_data, &got);
+		size_t k;
+
+		for (k = 0; defs && k < got && n < MAX_DEFS; k++) {
+			/* First come keeps the name; nothing may shadow a built-in tool. */
+			if (interp_of(defs[k].name) >= 0 || offered(t, n, defs[k].name)) {
+				say(notice, notice_data, "Tool %s ignored: the name is taken%s", defs[k].name,
+				    NULL);
+				continue;
+			}
+			t->defs[n] = defs[k];
+			t->owner[n++] = h;
+		}
+	}
+	t->ndefs = n;
 	*count = n;
 	return t->defs;
 }
@@ -183,6 +233,8 @@ static cgtp_err preview(void *self, const char *name, const char *input_json, ch
 	cgtp_err err;
 
 	*text = NULL;
+	if (owner_of(t, name))
+		return owner_of(t, name)->preview(owner_of(t, name)->self, name, input_json, text);
 	if (interp < 0 || !t->launcher[interp] || t->refused[interp])
 		return CGTP_OK;
 	err = program_of(input_json, &root, &code, &len);
@@ -253,6 +305,9 @@ static cgtp_err call(void *self, const char *name, const char *input_json, cgtp_
 	cgtp_err err;
 
 	*is_error = 0;
+	if (owner_of(t, name))
+		return owner_of(t, name)->call(owner_of(t, name)->self, name, input_json, cancelled,
+		                               cancel_data, out, is_error);
 	if (interp >= 0 && t->launcher[interp] && !t->refused[interp])
 		return run_interp(t, interp, input_json, cancelled, cancel_data, out, is_error);
 	if (interp < 0 && t->mcp && cgtp_mcp_allowed(t->allow, name)) {
@@ -278,7 +333,7 @@ cgtp_err cgtp_tools_new(const cgtp_tools_options *cfg, cgtp_tools **out)
 	launchers[CGTP_INTERP_PYTHON] = cfg->interp_python;
 	launchers[CGTP_INTERP_PERL] = cfg->interp_perl;
 	launchers[CGTP_INTERP_SHELL] = cfg->shell;
-	enabled = cfg->mcp_brave;
+	enabled = cfg->mcp_brave || cfg->keep_empty;
 	for (i = 0; i < CGTP_INTERP_COUNT; i++)
 		enabled |= launchers[i] && *launchers[i];
 	if (!enabled)
@@ -341,4 +396,14 @@ void cgtp_tools_free(cgtp_tools *t)
 const cgtp_tool_host *cgtp_tools_host(cgtp_tools *t)
 {
 	return t ? &t->host : NULL;
+}
+
+cgtp_err cgtp_tools_add_host(cgtp_tools *t, const cgtp_tool_host *host)
+{
+	if (!t || !host || !host->prepare || !host->preview || !host->call)
+		return CGTP_ERR_INVALID;
+	if (t->nextra >= MAX_EXTRA)
+		return CGTP_ERR_BUSY;
+	t->extra[t->nextra++] = host;
+	return CGTP_OK;
 }

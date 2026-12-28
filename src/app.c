@@ -26,6 +26,7 @@
 #define POLL_BUSY_MS 30
 #define SHUTDOWN_WAIT_MS 5000
 #define DRAFT_SAVE_SECONDS 2
+#define MAX_TOOLSETS 8
 
 struct app {
 	cgtp_loader *loader;
@@ -39,6 +40,9 @@ struct app {
 	cgtp_provider *provider;
 	cgtp_api *api;
 	cgtp_tools *tools;
+	const cgtp_toolset_iface *toolsets[MAX_TOOLSETS];
+	cgtp_tool_host *toolhosts[MAX_TOOLSETS];
+	size_t ntoolsets;
 	char *context; /* pinned blocks sent instead of the history, or NULL */
 
 	cgtp_conversation *conv;
@@ -758,7 +762,116 @@ static cgtp_err open_tools(struct app *app)
 	o.interp_perl = app->cfg.tool_interp_perl;
 	o.shell = app->cfg.tool_shell;
 	o.timeout_seconds = app->cfg.tool_timeout;
+	o.keep_empty = app->cfg.tool_modules && *app->cfg.tool_modules;
 	return cgtp_tools_new(&o, &app->tools);
+}
+
+static int listed(const char *list, const char *name, size_t len)
+{
+	while (list && *list) {
+		size_t n;
+
+		list += strspn(list, ", ");
+		n = strcspn(list, ", ");
+		if (n == len && strncmp(list, name, len) == 0)
+			return 1;
+		list += n;
+	}
+	return 0;
+}
+
+/* Loads one tool module and hands it the "<name>." settings. */
+static int open_toolset(struct app *app, const char *name, size_t len)
+{
+	const char *keys[64];
+	const char *values[64];
+	char module[64];
+	char errbuf[256] = "";
+	cgtp_toolset_env env;
+	cgtp_module *mod = NULL;
+	const cgtp_toolset_iface *iface;
+	cgtp_tool_host *host = NULL;
+	size_t i;
+	cgtp_err err;
+
+	if (len == 0 || len > 32 || app->ntoolsets >= MAX_TOOLSETS) {
+		fprintf(stderr, "cgtp: too many or invalid tool modules\n");
+		return -1;
+	}
+	snprintf(module, sizeof module, "tools_%.*s", (int)len, name);
+	err = cgtp_loader_open(app->loader, module, CGTP_MODULE_TOOLS, CGTP_TOOLSET_IFACE_VERSION, &mod);
+	if (err != CGTP_OK) {
+		fprintf(stderr, "cgtp: cannot load tool module '%.*s': %s\n", (int)len, name,
+		        cgtp_loader_last_error(app->loader));
+		return -1;
+	}
+	iface = cgtp_module_iface(mod);
+	memset(&env, 0, sizeof env);
+	for (i = 0; i < app->cfg.extra_count && env.count < 64; i++) {
+		const char *k = app->cfg.extra_keys[i];
+
+		if (strncmp(k, name, len) == 0 && k[len] == '.') {
+			keys[env.count] = k + len + 1;
+			values[env.count++] = app->cfg.extra_values[i];
+		}
+	}
+	env.keys = keys;
+	env.values = values;
+	env.launchers[0] = app->cfg.tool_interp_python;
+	env.launchers[1] = app->cfg.tool_interp_perl;
+	env.launchers[2] = app->cfg.tool_shell;
+	env.timeout_seconds = app->cfg.tool_timeout;
+	env.errbuf = errbuf;
+	env.errcap = sizeof errbuf;
+	err = iface->create(&env, &host);
+	if (err != CGTP_OK) {
+		fprintf(stderr, "cgtp: tool module '%.*s': %s\n", (int)len, name,
+		        errbuf[0] ? errbuf : cgtp_strerror(err));
+		return -1;
+	}
+	app->toolsets[app->ntoolsets] = iface;
+	app->toolhosts[app->ntoolsets++] = host;
+	err = cgtp_tools_add_host(app->tools, host);
+	if (err != CGTP_OK) {
+		fprintf(stderr, "cgtp: cannot add tool module '%.*s': %s\n", (int)len, name,
+		        cgtp_strerror(err));
+		return -1;
+	}
+	return 0;
+}
+
+static int open_toolsets(struct app *app)
+{
+	const char *list = app->cfg.tool_modules;
+	size_t i;
+
+	/* A setting for a module that is not loaded is almost always a typo. */
+	for (i = 0; i < app->cfg.extra_count; i++) {
+		const char *k = app->cfg.extra_keys[i];
+
+		if (!listed(list, k, (size_t)(strchr(k, '.') - k))) {
+			fprintf(stderr, "cgtp: setting '%s' belongs to a module missing from tool_modules\n", k);
+			return -1;
+		}
+	}
+	while (list && *list) {
+		size_t n;
+
+		list += strspn(list, ", ");
+		n = strcspn(list, ", ");
+		if (n > 0 && open_toolset(app, list, n) != 0)
+			return -1;
+		list += n;
+	}
+	return 0;
+}
+
+static void close_toolsets(struct app *app)
+{
+	while (app->ntoolsets > 0) {
+		app->ntoolsets--;
+		app->toolsets[app->ntoolsets]->destroy(app->toolhosts[app->ntoolsets]);
+	}
 }
 
 static int app_run(cgtp_loader *loader, int argc, char **argv)
@@ -814,6 +927,8 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		fprintf(stderr, "cgtp: cannot set up tools: %s\n", cgtp_strerror(err));
 		goto out;
 	}
+	if (open_toolsets(&app) != 0)
+		goto out;
 	cgtp_api_set_tools(app.api, cgtp_tools_host(app.tools));
 
 	err = cgtp_loader_open(loader, strcmp(app.cfg.frontend, "x11") == 0 ? "tui_x11" : "tui",
@@ -883,6 +998,7 @@ out:
 		app.ui->close(app.tui);
 	cgtp_api_free(app.api);
 	cgtp_tools_free(app.tools);
+	close_toolsets(&app);
 	free(app.context);
 	if (app.provider)
 		app.provider_iface->destroy(app.provider);

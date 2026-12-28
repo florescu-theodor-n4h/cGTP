@@ -35,12 +35,19 @@ typedef struct cgtp_tools_options {
 	const char *interp_perl;
 	const char *shell;
 	int timeout_seconds;
+	int keep_empty; /* create the set even with no built-in tool, for modules */
 } cgtp_tools_options;
 
 /* Copies what it needs. `*out` is NULL when no tool is enabled. */
 CGTP_API cgtp_err cgtp_tools_new(const cgtp_tools_options *options, cgtp_tools **out);
 CGTP_API void cgtp_tools_free(cgtp_tools *tools);
 CGTP_API const cgtp_tool_host *cgtp_tools_host(cgtp_tools *tools);
+
+/*
+ * Adds the tools of a module (borrowed until cgtp_tools_free). Names that
+ * clash with tools already offered are dropped with a notice.
+ */
+CGTP_API cgtp_err cgtp_tools_add_host(cgtp_tools *tools, const cgtp_tool_host *host);
 
 #ifdef __cplusplus
 }

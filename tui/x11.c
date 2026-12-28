@@ -22,6 +22,7 @@
 
 #include "json.h"
 #include "tui.h"
+#include "x11_pictures.h"
 
 struct message {
 	cgtp_ui_role role;
@@ -29,11 +30,12 @@ struct message {
 };
 
 enum button {
-	B_SEND, B_STOP, B_NEW, B_PREV, B_NEXT, B_DELETE, B_COPY, B_RUN, B_DENY, B_QUIT, B_COUNT
+	B_SEND, B_STOP, B_NEW, B_PREV, B_NEXT, B_DELETE, B_COPY, B_PICTURES, B_RUN, B_DENY, B_QUIT,
+	B_COUNT
 };
 
 static const char *const button_names[B_COUNT] = {
-	"Send", "Stop", "New", "Prev", "Next", "Delete", "Copy", "Run", "Deny", "Quit"
+	"Send", "Stop", "New", "Prev", "Next", "Delete", "Copy", "Pictures", "Run", "Deny", "Quit"
 };
 
 struct cgtp_tui {
@@ -53,6 +55,7 @@ struct cgtp_tui {
 	int dirty;
 	int timed_out;
 	int confirm_delete;
+	cgtp_x11_pictures *pictures;
 
 	cgtp_ui_event_type pending;
 	int64_t pending_id;
@@ -60,6 +63,14 @@ struct cgtp_tui {
 
 /* Xt actions carry no user data; there is one window per process. */
 static struct cgtp_tui *instance;
+/* Lets the front end load its optional picture decoder on demand. */
+static cgtp_loader *module_host;
+
+static cgtp_err x_init(cgtp_loader *host)
+{
+	module_host = host;
+	return CGTP_OK;
+}
 
 static String fallback[] = {
 	"*international: True",
@@ -251,6 +262,21 @@ static void pressed(Widget w, XtPointer client, XtPointer call)
 			request(tui, CGTP_UI_EV_APPROVAL, b == B_RUN);
 		break;
 	case B_QUIT: request(tui, CGTP_UI_EV_QUIT, 0); break;
+	case B_PICTURES: {
+		const char *texts[64];
+		char status[256];
+		size_t first = tui->nmsgs > 64 ? tui->nmsgs - 64 : 0;
+		size_t i;
+
+		for (i = first; i < tui->nmsgs; i++)
+			texts[i - first] = tui->msgs[i].text.data ? tui->msgs[i].text.data : "";
+		if (tui->pictures)
+			cgtp_x11_pictures_show(tui->pictures, texts, tui->nmsgs - first, status, sizeof status);
+		else
+			snprintf(status, sizeof status, "Pictures are unavailable");
+		XtVaSetValues(tui->status, XtNlabel, status, NULL);
+		break;
+	}
 	case B_COUNT: break;
 	}
 }
@@ -351,6 +377,7 @@ static cgtp_err x_open(const cgtp_tui_options *options, cgtp_tui **out)
 	XtOverrideTranslations(tui->shell,
 	                       XtParseTranslationTable("<Message>WM_PROTOCOLS: cgtp-quit()"));
 	XtRealizeWidget(tui->shell);
+	tui->pictures = cgtp_x11_pictures_new(module_host, tui->shell);
 	wm_delete = XInternAtom(tui->display, "WM_DELETE_WINDOW", False);
 	XSetWMProtocols(tui->display, XtWindow(tui->shell), &wm_delete, 1);
 	*out = tui;
@@ -370,6 +397,7 @@ static void x_close(cgtp_tui *tui)
 {
 	if (!tui)
 		return;
+	cgtp_x11_pictures_free(tui->pictures);
 	XtDestroyWidget(tui->shell);
 	XtDestroyApplicationContext(tui->app);
 	free_messages(tui);
@@ -539,7 +567,7 @@ static const cgtp_module_info x_info = {
 	CGTP_MODULE_TUI,
 	"tui_x11",
 	CGTP_TUI_IFACE_VERSION,
-	NULL,
+	x_init,
 	NULL,
 	&x_iface
 };

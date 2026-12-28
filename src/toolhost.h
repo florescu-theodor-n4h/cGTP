@@ -39,6 +39,31 @@ typedef struct cgtp_tool_host {
 	                 void *cancel_data, cgtp_buf *out, int *is_error);
 } cgtp_tool_host;
 
+/*
+ * Loadable tool modules (kind CGTP_MODULE_TOOLS) add hosts to the tool set.
+ * The application hands each module its own settings: config lines
+ * "<module>.<key>=<value>", with the prefix removed.
+ */
+#define CGTP_TOOLSET_IFACE_VERSION 1u
+
+typedef struct cgtp_toolset_env {
+	const char *const *keys;
+	const char *const *values;
+	size_t count;
+	/* Sandboxed launchers: python, perl, shell; NULL when not configured. */
+	const char *launchers[3];
+	int timeout_seconds;
+	char *errbuf; /* receives the reason when create() fails */
+	size_t errcap;
+} cgtp_toolset_env;
+
+typedef struct cgtp_toolset_iface {
+	const char *name;
+	/* `*out` stays valid until destroy(). Runs on the UI thread. */
+	cgtp_err (*create)(const cgtp_toolset_env *env, cgtp_tool_host **out);
+	void (*destroy)(cgtp_tool_host *host);
+} cgtp_toolset_iface;
+
 #ifdef __cplusplus
 }
 #endif

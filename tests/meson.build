@@ -24,6 +24,16 @@ test_process = executable('test_process', 'test_process.c',
 
 test('process', test_process)
 
+test_modules = executable('test_modules', 'test_modules.c',
+  c_args: pictures_args,
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, mlcore_dep, png_dep])
+
+test('modules', find_program('sh'),
+  args: [files('test_modules.sh'), test_modules, files('fake_gpio.sh')],
+  env: {'CGTP_MODULE_PATH': fs.parent(pictures_mod.full_path())},
+  depends: [pictures_mod, gpio_mod])
+
 test_tools = executable('test_tools', 'test_tools.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, api_dep, sandbox_dep, tools_dep])

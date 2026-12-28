@@ -41,7 +41,7 @@ typedef struct cgtp_config {
 	char *base_url;      /* NULL: provider default */
 	char *system_prompt; /* NULL: none */
 	char *database;      /* NULL: default location */
-	char *clipboard;     /* "auto", "osc52", "xterm" or "wayland" */
+	char *clipboard;     /* "auto", "osc52", "xterm", "wayland" or "x11" */
 	char *frontend;      /* "tui" or "x11" */
 	/* Tools are off unless configured. */
 	int mcp_brave;
@@ -54,6 +54,11 @@ typedef struct cgtp_config {
 	char *tool_interp_perl;
 	char *tool_shell;
 	int tool_timeout;         /* seconds */
+	char *tool_modules;       /* comma separated module names, NULL: none */
+	/* Lines "<module>.<key>=<value>", passed on to the tool modules. */
+	char **extra_keys;
+	char **extra_values;
+	size_t extra_count;
 } cgtp_config;
 
 CGTP_API cgtp_err cgtp_config_defaults(cgtp_config *cfg);

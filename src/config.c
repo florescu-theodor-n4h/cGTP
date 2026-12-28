@@ -88,6 +88,17 @@ void cgtp_config_free(cgtp_config *cfg)
 	free(cfg->tool_interp_python);
 	free(cfg->tool_interp_perl);
 	free(cfg->tool_shell);
+	free(cfg->tool_modules);
+	{
+		size_t i;
+
+		for (i = 0; i < cfg->extra_count; i++) {
+			free(cfg->extra_keys[i]);
+			free(cfg->extra_values[i]);
+		}
+	}
+	free(cfg->extra_keys);
+	free(cfg->extra_values);
 	memset(cfg, 0, sizeof *cfg);
 }
 
@@ -210,6 +221,8 @@ static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, c
 	} else if (is_word(key, klen, "tool_shell")) {
 		field = &cfg->tool_shell;
 		absolute = 1;
+	} else if (is_word(key, klen, "tool_modules")) {
+		field = &cfg->tool_modules;
 	} else {
 		return CGTP_ERR_NOT_FOUND;
 	}
@@ -218,6 +231,54 @@ static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, c
 		return CGTP_ERR_PARSE;
 	}
 	return set_string(field, val, vlen);
+}
+
+/*
+ * "<module>.<key>" settings belong to tool modules; they are kept verbatim
+ * (a later line replaces an earlier one) and checked by the module itself.
+ */
+static cgtp_err apply_module_key(cgtp_config *cfg, const char *key, size_t klen, const char *val,
+                                 size_t vlen, int line, char *errbuf, size_t errcap)
+{
+	const char *dot = memchr(key, '.', klen);
+	char **keys;
+	char **values;
+	char *k;
+	char *v;
+	size_t i;
+
+	if (!dot)
+		return CGTP_ERR_NOT_FOUND;
+	if (!valid_name(key, (size_t)(dot - key)) || dot + 1 == key + klen) {
+		fail(errbuf, errcap, "invalid module setting name", NULL, line);
+		return CGTP_ERR_PARSE;
+	}
+	v = dup_range(val, vlen);
+	if (!v)
+		return CGTP_ERR_NOMEM;
+	for (i = 0; i < cfg->extra_count; i++) {
+		if (strlen(cfg->extra_keys[i]) == klen && strncmp(cfg->extra_keys[i], key, klen) == 0) {
+			free(cfg->extra_values[i]);
+			cfg->extra_values[i] = v;
+			return CGTP_OK;
+		}
+	}
+	k = dup_range(key, klen);
+	keys = realloc(cfg->extra_keys, (cfg->extra_count + 1) * sizeof *keys);
+	if (keys)
+		cfg->extra_keys = keys;
+	values = realloc(cfg->extra_values, (cfg->extra_count + 1) * sizeof *values);
+	if (values)
+		cfg->extra_values = values;
+	if (!k || !keys || !values) {
+		free(k);
+		free(v);
+		return CGTP_ERR_NOMEM;
+	}
+	cfg->extra_keys[cfg->extra_count] = k;
+	cfg->extra_values[cfg->extra_count] = v;
+	cfg->extra_count++;
+	return CGTP_OK;
 }
 
 static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const char *val, size_t vlen,
@@ -280,6 +341,8 @@ static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const 
 	{
 		cgtp_err err = apply_tool_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
 
+		if (err == CGTP_ERR_NOT_FOUND)
+			err = apply_module_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
 		if (err != CGTP_ERR_NOT_FOUND)
 			return err;
 	}

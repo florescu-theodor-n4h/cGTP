@@ -108,6 +108,30 @@ static int inside(const char *dir, const char *path)
 	return strncmp(dir, path, n) == 0 && path[n] == '/' && strchr(path + n + 1, '/') == NULL;
 }
 
+cgtp_err cgtp_sandbox_trusted_program(const char *path, char *resolved, size_t resolved_cap,
+                                      char *reason, size_t reason_cap)
+{
+	char real[PATH_MAX];
+	char dir[PATH_MAX];
+	char *slash;
+
+	if (!path || !plain_path(path) || !realpath(path, real))
+		return refuse(reason, reason_cap, "'%s' must be a plain absolute path to a program",
+		              path ? path : "");
+	snprintf(dir, sizeof dir, "%s", real);
+	slash = strrchr(dir, '/');
+	if (slash && slash != dir)
+		*slash = '\0';
+	if (!trusted(real, 0) || !trusted(dir, 1) || !trusted_ancestors(dir))
+		return refuse(reason, reason_cap,
+		              "'%s' must be executable, owned by you or root and writable by nobody else",
+		              real);
+	if (strlen(real) >= resolved_cap)
+		return refuse(reason, reason_cap, "path too long%s", "");
+	strcpy(resolved, real);
+	return CGTP_OK;
+}
+
 cgtp_err cgtp_sandbox_check_paths(const char *launcher, char *resolved, size_t resolved_cap,
                                   char *dir, size_t dir_cap, char *reason, size_t reason_cap)
 {

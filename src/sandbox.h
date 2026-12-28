@@ -51,6 +51,14 @@ CGTP_API cgtp_err cgtp_sandbox_check_paths(const char *launcher, char *resolved,
 /* True for an acceptable first line of the "sandbox" answer. */
 CGTP_API int cgtp_sandbox_answer_ok(const char *answer);
 
+/*
+ * For helper programs that are not sandboxes (e.g. a hardware bridge): the
+ * absolute path must resolve to an executable owned by you or root that
+ * nobody else can modify, in a directory chain nobody else can modify.
+ */
+CGTP_API cgtp_err cgtp_sandbox_trusted_program(const char *path, char *resolved, size_t resolved_cap,
+                                               char *reason, size_t reason_cap);
+
 #ifdef __cplusplus
 }
 #endif
