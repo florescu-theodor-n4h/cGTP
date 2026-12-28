@@ -15,10 +15,12 @@
 #include "config.h"
 #include "conversation.h"
 #include "i18n.h"
+#include "match.h"
 #include "message.h"
 #include "module.h"
 #include "provider.h"
 #include "stream.h"
+#include "usage.h"
 
 static int failures;
 
@@ -590,8 +592,89 @@ static void test_conversation(void)
 	cgtp_conversation_free(conv);
 }
 
+/* The first match of `pattern` in `text` as a string, "-" when none. */
+static const char *first_match(const char *pattern, const char *text)
+{
+	static char out[128];
+	cgtp_match *m = NULL;
+	size_t start;
+	size_t end;
+
+	if (cgtp_match_new(pattern, &m) != CGTP_OK)
+		return "!";
+	if (cgtp_match_find(m, text, strlen(text), 0, &start, &end))
+		snprintf(out, sizeof out, "%.*s", (int)(end - start), text + start);
+	else
+		snprintf(out, sizeof out, "-");
+	cgtp_match_free(m);
+	return out;
+}
+
+#define MATCHES(pattern, text, want) CHECK(strcmp(first_match(pattern, text), want) == 0)
+
+static void test_match(void)
+{
+	cgtp_match *m = NULL;
+
+	MATCHES("error", "an ERROR here", "ERROR");
+	MATCHES("Error", "an error here", "-");
+	MATCHES("foo(", "call foo(x)", "foo(");
+	MATCHES("a.b", "axb a.b", "a.b");
+	MATCHES("line #", "at line 4217: x", "line 4217");
+	MATCHES("#ms", "took 15ms", "15ms");
+	MATCHES("cgtp_@(", "x = cgtp_buf_init(&b);", "cgtp_buf_init(");
+	MATCHES("be?t", "a bet best", "best");
+	MATCHES("?", "\xC3\xA9t", "\xC3\xA9");
+	MATCHES("foo*bar", "foo 1 bar 2 bar", "foo 1 bar");
+	MATCHES("foo*", "say foo and more\nnext", "foo and more");
+	MATCHES("*bar", "a bar", "bar");
+	MATCHES("a*b", "a\nb", "-");
+	MATCHES("cat|dog", "hot dog", "dog");
+	MATCHES("^int", "print\nint x", "int");
+	MATCHES("^int", "print", "-");
+	MATCHES(";$", "a; b;\n", ";");
+	MATCHES("\\*p", "int *p;", "*p");
+	MATCHES("*", "\nsome", "some");
+	CHECK(cgtp_match_new("", &m) == CGTP_ERR_INVALID);
+	CHECK(cgtp_match_new("|", &m) == CGTP_ERR_INVALID);
+	CHECK(cgtp_match_new("a|", &m) == CGTP_OK);
+	CHECK(cgtp_match_count(m, "banana", 6) == 3);
+	cgtp_match_free(m);
+}
+
+static void test_usage(void)
+{
+	cgtp_price p;
+	cgtp_tokens t = { 1000000, 500000, 0, 0 };
+	cgtp_budget b;
+	cgtp_budget tighter;
+	const char *which = NULL;
+
+	CHECK(cgtp_price_parse("3:15", &p) == CGTP_OK);
+	CHECK(cgtp_price_cost(&p, &t) > 10.49 && cgtp_price_cost(&p, &t) < 10.51);
+	CHECK(cgtp_price_parse("3", &p) == CGTP_ERR_PARSE);
+	CHECK(cgtp_price_parse("3:-1", &p) == CGTP_ERR_PARSE);
+	CHECK(cgtp_price_parse("nan:1", &p) == CGTP_ERR_PARSE);
+	CHECK(cgtp_price_parse("1:2:3", &p) == CGTP_ERR_PARSE);
+	cgtp_budget_defaults(&b);
+	CHECK(cgtp_budget_check(&b, 1e6, 1e6, 1e6, &which) == CGTP_BUDGET_OK);
+	CHECK(cgtp_budget_set(&b, "day", "2") == CGTP_OK);
+	CHECK(cgtp_budget_set(&b, "tool_rounds", "1.5") == CGTP_ERR_PARSE);
+	CHECK(cgtp_budget_set(&b, "nothing", "1") == CGTP_ERR_NOT_FOUND);
+	CHECK(cgtp_budget_check(&b, 0, 0, 1.7, &which) == CGTP_BUDGET_WARN);
+	CHECK(cgtp_budget_check(&b, 0, 0, 2, &which) == CGTP_BUDGET_STOP);
+	CHECK(which && strcmp(which, "day") == 0);
+	cgtp_budget_defaults(&tighter);
+	tighter.day = 5;
+	tighter.request = 1;
+	cgtp_budget_tighten(&b, &tighter);
+	CHECK(b.day == 2 && b.request == 1);
+}
+
 int main(void)
 {
+	test_match();
+	test_usage();
 	test_message_roundtrip();
 	test_message_rejects_bad_json();
 	test_json_parse();

@@ -9,7 +9,7 @@ test('render', test_render)
 test_core = executable('test_core', 'test_core.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, stream_dep, api_dep, config_dep, conversation_dep,
-    i18n_dep])
+    i18n_dep, match_dep, usage_dep])
 
 provider_dir = fs.parent(anthropic_mod.full_path())
 

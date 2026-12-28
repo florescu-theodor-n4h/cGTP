@@ -25,6 +25,24 @@ stream_lib = shared_library('cgtp_stream', 'stream.c',
 
 stream_dep = declare_dependency(link_with: stream_lib, include_directories: inc)
 
+match_lib = shared_library('cgtp_match', 'match.c',
+  include_directories: inc,
+  dependencies: [module_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+match_dep = declare_dependency(link_with: match_lib, include_directories: inc)
+
+usage_lib = shared_library('cgtp_usage', 'usage.c',
+  include_directories: inc,
+  dependencies: [module_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+usage_dep = declare_dependency(link_with: usage_lib, include_directories: inc)
+
 # The platform layer: the only libraries built against POSIX.
 posix_args = ['-D_XOPEN_SOURCE=700']
 
