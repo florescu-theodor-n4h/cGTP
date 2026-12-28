@@ -43,6 +43,7 @@ typedef struct cgtp_config {
 	char *database;      /* NULL: default location */
 	char *clipboard;     /* "auto", "osc52", "xterm", "wayland" or "x11" */
 	char *frontend;      /* "tui" or "x11" */
+	char *language;      /* "auto", "en" or a catalog name such as "ro" */
 	/* Tools are off unless configured. */
 	int mcp_brave;
 	int mcp_require_sandbox;

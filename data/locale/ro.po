@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Romanian translation of the cgtp interface.
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "A minimal terminal chat client"
+msgstr "Un client de chat minimal pentru terminal"
+
+msgid "Enter         send message"
+msgstr "Enter         trimite mesajul"
+
+msgid "Alt+Enter     new line (also Ctrl+J)"
+msgstr "Alt+Enter     rând nou (și Ctrl+J)"
+
+msgid "Ctrl+N        new conversation"
+msgstr "Ctrl+N        conversație nouă"
+
+msgid "Ctrl+B        conversation list"
+msgstr "Ctrl+B        lista conversațiilor"
+
+msgid "Ctrl+Y        copy last code block"
+msgstr "Ctrl+Y        copiază ultimul bloc de cod"
+
+msgid "PgUp / PgDn   scroll history"
+msgstr "PgUp / PgDn   derulează istoricul"
+
+msgid "Esc           stop generation / select blocks (vim keys)"
+msgstr "Esc           oprește răspunsul / selectează blocuri (taste vim)"
+
+msgid ": and /       commands and search in normal mode"
+msgstr ": și /        comenzi și căutare în modul normal"
+
+msgid "Ctrl+C        stop generation, or quit"
+msgstr "Ctrl+C        oprește răspunsul sau ieși"
+
+msgid "Ctrl+R        retry, or resume a cut-off reply"
+msgstr "Ctrl+R        reîncearcă sau continuă un răspuns întrerupt"
+
+msgid "/help         more commands"
+msgstr "/help         mai multe comenzi"
+
+msgid "generating  Esc to stop"
+msgstr "se generează  Esc oprește"
+
+msgid "EDIT  Enter save  Esc cancel"
+msgstr "EDITARE  Enter salvează  Esc renunță"
+
+msgid "j/k Space pin Enter view e dd y : /"
+msgstr "j/k Spațiu fixează Enter vezi e dd y : /"
+
+msgid "CHATS  Enter open  or just type"
+msgstr "CONVERSAȚII  Enter deschide  sau scrie direct"
+
+msgid "Enter send  Alt+Enter newline  Ctrl+B chats"
+msgstr "Enter trimite  Alt+Enter rând nou  Ctrl+B conversații"
+
+msgid "y run   n/Esc deny   j/k scroll   (%zu lines)"
+msgstr "y rulează   n/Esc refuză   j/k derulează   (%zu rânduri)"
+
+msgid "Enter or q: acknowledge"
+msgstr "Enter sau q: am înțeles"
+
+msgid "y copy   j/k scroll   q/Esc close   (%zu lines)"
+msgstr "y copiază   j/k derulează   q/Esc închide   (%zu rânduri)"
+
+msgid "Nothing to copy"
+msgstr "Nimic de copiat"
+
+msgid "Copied %zu bytes (%s)"
+msgstr "Am copiat %zu octeți (%s)"
+
+msgid "Still generating, press Esc to stop"
+msgstr "Încă se generează, apasă Esc pentru a opri"
+
+msgid "Press d again to delete this block"
+msgstr "Apasă din nou d pentru a șterge blocul"
+
+msgid "Press d again to delete this chat"
+msgstr "Apasă din nou d pentru a șterge conversația"
+
+msgid "No block selected"
+msgstr "Niciun bloc selectat"
+
+msgid "Nothing to show"
+msgstr "Nimic de afișat"
+
+msgid "Not found: %s"
+msgstr "Nu am găsit: %s"
+
+msgid "Summary saved: the %zu earlier messages stay here but are no longer sent."
+msgstr "Rezumat salvat: cele %zu mesaje anterioare rămân aici, dar nu se mai trimit."
+
+msgid "Stopped. Press Ctrl+R (or /retry) to let the reply continue."
+msgstr "Oprit. Apasă Ctrl+R (sau /retry) ca răspunsul să continue."
+
+msgid ""
+"%s\nNothing is lost: your message and the partial reply are saved. Press Ctrl+R (or "
+"/retry) to continue the reply when the network is back."
+msgstr ""
+"%s\nNu s-a pierdut nimic: mesajul și răspunsul parțial sunt salvate. Apasă Ctrl+R (sau "
+"/retry) pentru a continua când rețeaua revine."
+
+msgid "%s\nYour message is saved. Press Ctrl+R (or /retry) to send it again."
+msgstr "%s\nMesajul este salvat. Apasă Ctrl+R (sau /retry) pentru a-l retrimite."
+
+msgid "There is not enough new conversation to summarise."
+msgstr "Nu există destulă conversație nouă pentru un rezumat."
+
+msgid "Saved %zu bytes to %s"
+msgstr "Am salvat %zu octeți în %s"
+
+msgid "%s already exists. Add ! to overwrite it (:w! FILE)."
+msgstr "%s există deja. Adaugă ! pentru a-l suprascrie (:w! FIȘIER)."
+
+msgid "Wait for the reply to finish, or press Esc to stop it."
+msgstr "Așteaptă terminarea răspunsului sau apasă Esc pentru a-l opri."
+
+msgid "No API key found. Set the ANTHROPIC_API_KEY environment variable, then restart."
+msgstr "Nu am găsit o cheie API. Setează variabila ANTHROPIC_API_KEY și repornește."

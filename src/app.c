@@ -22,6 +22,7 @@
 #include "storage.h"
 #include "tools.h"
 #include "session.h"
+#include "i18n.h"
 #include "tui.h"
 
 #define POLL_IDLE_MS 100
@@ -499,7 +500,7 @@ static void on_summary_done(struct app *app, const cgtp_api_event *ev)
 	} else {
 		persist(app);
 		show_conversation(app);
-		notice(app, "Summary saved: the %zu earlier messages stay here but are no longer sent.",
+		notice(app, T("Summary saved: the %zu earlier messages stay here but are no longer sent."),
 		       app->summary_upto);
 	}
 	cgtp_buf_free(&app->summary_text);
@@ -538,7 +539,7 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 		update_status(app, extra);
 	} else if (res->code == CGTP_ERR_CANCELLED) {
 		if (partial)
-			notice(app, "Stopped. Press Ctrl+R (or /retry) to let the reply continue.");
+			notice(app, "%s", T("Stopped. Press Ctrl+R (or /retry) to let the reply continue."));
 		else
 			app->ui->set_notice(app->tui, NULL);
 		update_status(app, "stopped");
@@ -548,10 +549,11 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 		if (res->code == CGTP_ERR_AUTH)
 			notice(app, "Error: %s\nCheck the API key of your provider and restart cgtp.", why);
 		else if (partial)
-			notice(app, "%s\nNothing is lost: your message and the partial reply are saved. "
-			            "Press Ctrl+R (or /retry) to continue the reply when the network is back.", why);
+			notice(app, T("%s\nNothing is lost: your message and the partial reply are saved. "
+			              "Press Ctrl+R (or /retry) to continue the reply when the network is back."),
+			       why);
 		else
-			notice(app, "%s\nYour message is saved. Press Ctrl+R (or /retry) to send it again.", why);
+			notice(app, T("%s\nYour message is saved. Press Ctrl+R (or /retry) to send it again."), why);
 		update_status(app, "error");
 	}
 	persist(app);
@@ -582,7 +584,7 @@ static void start_summary(struct app *app)
 		return;
 	}
 	if (app->conv->count < 2 || app->conv->count - app->conv->summary_upto < 2) {
-		notice(app, "There is not enough new conversation to summarise.");
+		notice(app, "%s", T("There is not enough new conversation to summarise."));
 		return;
 	}
 	msgs = calloc(app->conv->count + 2, sizeof *msgs);
@@ -928,9 +930,9 @@ static void save_file(struct app *app, const char *path, const char *content, in
 		err = cgtp_export_write(path, out.data ? out.data : "", out.len, overwrite, resolved,
 		                        sizeof resolved);
 	if (err == CGTP_OK)
-		notice(app, "Saved %zu bytes to %s", out.len, resolved);
+		notice(app, T("Saved %zu bytes to %s"), out.len, resolved);
 	else if (err == CGTP_ERR_BUSY)
-		notice(app, "%s already exists. Add ! to overwrite it (:w! FILE).", resolved);
+		notice(app, T("%s already exists. Add ! to overwrite it (:w! FILE)."), resolved);
 	else
 		notice(app, "Error: could not save to %s: %s", path, cgtp_strerror(err));
 	cgtp_buf_free(&out);
@@ -942,13 +944,13 @@ static void handle_submit(struct app *app, const char *text, const char *context
 
 	if (text[0] == '/' && text[1] != '\0' && text[1] != ' ') {
 		if (app->awaiting)
-			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
 		else
 			handle_command(app, text);
 		return;
 	}
 	if (app->awaiting) {
-		notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+		notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
 		return;
 	}
 	free(app->context);
@@ -979,7 +981,7 @@ static void handle_event(struct app *app, const cgtp_ui_event *ev)
 		break;
 	case CGTP_UI_EV_EDIT_BLOCK:
 		if (app->awaiting)
-			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
 		else
 			edit_block(app, ev);
 		break;
@@ -1003,19 +1005,19 @@ static void handle_event(struct app *app, const cgtp_ui_event *ev)
 		break;
 	case CGTP_UI_EV_NEW:
 		if (app->awaiting)
-			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
 		else if (new_conversation(app) != CGTP_OK)
 			notice(app, "Error: could not create a conversation");
 		break;
 	case CGTP_UI_EV_SWITCH:
 		if (app->awaiting)
-			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
 		else
 			open_conversation(app, ev->id);
 		break;
 	case CGTP_UI_EV_DELETE:
 		if (app->awaiting)
-			notice(app, "Wait for the reply to finish, or press Esc to stop it.");
+			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
 		else
 			delete_conversation(app, ev->id);
 		break;
@@ -1268,6 +1270,13 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		err = cgtp_config_apply_env(&app.cfg, errbuf, sizeof errbuf);
 	if (err == CGTP_OK)
 		err = cgtp_config_apply_policy(&app.cfg);
+	if (err == CGTP_OK) {
+		size_t rejected = 0;
+
+		/* A missing catalog only means English. */
+		if (cgtp_i18n_set_language(app.cfg.language, &rejected) == CGTP_OK && rejected > 0)
+			fprintf(stderr, "cgtp: ignored %zu unsafe translations\n", rejected);
+	}
 	if (err != CGTP_OK) {
 		fprintf(stderr, "cgtp: configuration error: %s\n", errbuf[0] ? errbuf : cgtp_strerror(err));
 		goto out;
@@ -1347,7 +1356,7 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 	if (!app.store)
 		notice(&app, "Conversations will not be saved: %s", errbuf[0] ? errbuf : "storage is disabled");
 	if (!app.cfg.api_key && strcmp(app.cfg.provider, "anthropic") == 0)
-		notice(&app, "No API key found. Set the ANTHROPIC_API_KEY environment variable, then restart.");
+		notice(&app, "%s", T("No API key found. Set the ANTHROPIC_API_KEY environment variable, then restart."));
 	if (strcmp(app.cfg.provider, "anthropic") != 0 && strcmp(app.cfg.model, CGTP_DEFAULT_MODEL) == 0)
 		notice(&app, "The model is still the Anthropic default. Set model= for this provider, "
 		             "or use /model NAME.");
@@ -1382,6 +1391,7 @@ out:
 	cgtp_conversation_free(app.conv);
 	cgtp_storage_close(app.store);
 	cgtp_config_free(&app.cfg);
+	cgtp_i18n_unload();
 	return rc;
 }
 

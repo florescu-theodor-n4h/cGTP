@@ -111,11 +111,20 @@ session_lib = shared_library('cgtp_session', 'session.c',
 
 session_dep = declare_dependency(link_with: session_lib, include_directories: inc)
 
+i18n_lib = shared_library('cgtp_i18n', 'i18n.c',
+  include_directories: inc,
+  dependencies: [module_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+i18n_dep = declare_dependency(link_with: i18n_lib, include_directories: inc)
+
 app_mod = shared_library('cgtp_app', 'app.c',
   name_prefix: '',
   include_directories: inc,
   dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep, storage_dep,
-    tools_dep, export_dep, session_dep],
+    tools_dep, export_dep, session_dep, i18n_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

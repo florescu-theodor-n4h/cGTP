@@ -20,6 +20,7 @@
 #include "tui.h"
 #include "viewer.h"
 #include "process.h"
+#include "i18n.h"
 
 #define MAX_INPUT_ROWS 6
 #define SIDEBAR_WIDTH 30
@@ -530,6 +531,7 @@ static void draw_welcome(cgtp_tui *tui, int y0, int x0, int x1)
 		"Esc           stop generation / select blocks (vim keys)",
 		": and /       commands and search in normal mode",
 		"Ctrl+C        stop generation, or quit",
+		"Ctrl+R        retry, or resume a cut-off reply",
 		"/help         more commands"
 	};
 	int count = (int)(sizeof lines / sizeof lines[0]);
@@ -539,7 +541,7 @@ static void draw_welcome(cgtp_tui *tui, int y0, int x0, int x1)
 	if (y < y0)
 		y = y0;
 	for (i = 0; i < count && y + i < y0 + tui->chat_h; i++)
-		put_text(tui, y + i, x0 + 2, x1, lines[i], strlen(lines[i]),
+		put_text(tui, y + i, x0 + 2, x1, T(lines[i]), strlen(T(lines[i])),
 		         i == 0 ? CGTP_ST_ASSISTANT : CGTP_ST_HINT);
 }
 
@@ -663,16 +665,16 @@ static void draw_status(cgtp_tui *tui)
 	char hint[128];
 
 	if (tui->busy) {
-		snprintf(hint, sizeof hint, "%s generating  Esc to stop ",
-		         spinner_frames[tui->spinner % SPINNER_FRAMES]);
+		snprintf(hint, sizeof hint, "%s %s ", spinner_frames[tui->spinner % SPINNER_FRAMES],
+		         T("generating  Esc to stop"));
 	} else if (tui->editing) {
-		snprintf(hint, sizeof hint, "EDIT  Enter save  Esc cancel ");
+		snprintf(hint, sizeof hint, "%s ", T("EDIT  Enter save  Esc cancel"));
 	} else if (tui->mode == MODE_NORMAL) {
-		snprintf(hint, sizeof hint, "j/k Space pin Enter view e dd y : / ");
+		snprintf(hint, sizeof hint, "%s ", T("j/k Space pin Enter view e dd y : /"));
 	} else if (tui->mode == MODE_PANEL) {
-		snprintf(hint, sizeof hint, "CHATS  Enter open  or just type ");
+		snprintf(hint, sizeof hint, "%s ", T("CHATS  Enter open  or just type"));
 	} else {
-		snprintf(hint, sizeof hint, "Enter send  Alt+Enter newline  Ctrl+B chats ");
+		snprintf(hint, sizeof hint, "%s ", T("Enter send  Alt+Enter newline  Ctrl+B chats"));
 	}
 	if (tui->scroll > 0)
 		snprintf(right, sizeof right, "\xE2\x86\x91%ld  %s", tui->scroll, hint);
@@ -776,12 +778,12 @@ static void draw_viewer(cgtp_tui *tui)
 	if (tui->flash_until > now_ms())
 		snprintf(hint, sizeof hint, "%s", tui->flash);
 	else if (approval)
-		snprintf(hint, sizeof hint, "y run   n/Esc deny   j/k scroll   (%zu lines)",
+		snprintf(hint, sizeof hint, T("y run   n/Esc deny   j/k scroll   (%zu lines)"),
 		         tui->viewer.r.nlines);
 	else if (titled)
-		snprintf(hint, sizeof hint, "Enter or q: acknowledge");
+		snprintf(hint, sizeof hint, "%s", T("Enter or q: acknowledge"));
 	else
-		snprintf(hint, sizeof hint, "y copy   j/k scroll   q/Esc close   (%zu lines)",
+		snprintf(hint, sizeof hint, T("y copy   j/k scroll   q/Esc close   (%zu lines)"),
 		         tui->viewer.r.nlines);
 	put_fill(tui, tui->rows - 1, 0, tui->cols, CGTP_ST_STATUS);
 	put_text(tui, tui->rows - 1, 0, tui->cols, hint, strlen(hint), CGTP_ST_STATUS);
@@ -823,12 +825,12 @@ static void copy_text(cgtp_tui *tui, const char *text, size_t len)
 	cgtp_err err;
 
 	if (len == 0) {
-		flash_msg(tui, "Nothing to copy");
+		flash_msg(tui, T("Nothing to copy"));
 		return;
 	}
 	err = cgtp_clipboard_copy(&tui->clip, text, len, &used);
 	if (err == CGTP_OK)
-		flash_msg(tui, "Copied %zu bytes (%s)", len, used);
+		flash_msg(tui, T("Copied %zu bytes (%s)"), len, used);
 	else if (err == CGTP_ERR_INVALID)
 		flash_msg(tui, "Too large to copy through the terminal (%zu bytes)", len);
 	else
@@ -852,7 +854,7 @@ static void copy_code_block(cgtp_tui *tui)
 	struct view_msg *m = last_assistant(tui);
 
 	if (!m) {
-		flash_msg(tui, "Nothing to copy");
+		flash_msg(tui, T("Nothing to copy"));
 		return;
 	}
 	ensure_rendered(tui, m);
@@ -1155,7 +1157,7 @@ static void copy_selection(cgtp_tui *tui)
 	if (text)
 		copy_text(tui, text, len);
 	else
-		flash_msg(tui, "Nothing to copy");
+		flash_msg(tui, T("Nothing to copy"));
 	free(text);
 }
 
@@ -1165,7 +1167,7 @@ static void open_viewer(cgtp_tui *tui)
 	char *text = gather_blocks(tui, GATHER_COPY, &len);
 
 	if (!text || cgtp_viewer_set(&tui->viewer, "", text, len) != CGTP_OK) {
-		flash_msg(tui, "Nothing to show");
+		flash_msg(tui, T("Nothing to show"));
 	} else {
 		tui->return_mode = MODE_NORMAL;
 		tui->mode = MODE_VIEWER;
@@ -1202,9 +1204,9 @@ static struct view_block *editable_block(cgtp_tui *tui)
 	struct view_block *b = current_block(tui);
 
 	if (!b)
-		flash_msg(tui, "No block selected");
+		flash_msg(tui, T("No block selected"));
 	else if (tui->busy)
-		flash_msg(tui, "Still generating, press Esc to stop");
+		flash_msg(tui, T("Still generating, press Esc to stop"));
 	else if (tui->msgs[tui->sel_msg].role == CGTP_UI_INFO)
 		flash_msg(tui, "Local messages cannot be changed");
 	else
@@ -1358,7 +1360,7 @@ static void search(cgtp_tui *tui, int dir)
 	}
 	tui->sel_msg = mi;
 	tui->sel_blk = bi;
-	flash_msg(tui, "Not found: %s", tui->query);
+	flash_msg(tui, T("Not found: %s"), tui->query);
 }
 
 /*
@@ -1615,7 +1617,7 @@ static void handle_panel_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_even
 			set_event(tui, ev, CGTP_UI_EV_DELETE, tui->convs[tui->sel].id);
 		} else if (tui->sel < tui->nconvs) {
 			tui->pending_delete = 1;
-			flash_msg(tui, "Press d again to delete this chat");
+			flash_msg(tui, T("Press d again to delete this chat"));
 		}
 	} else if (!is_code && ch == 'n') {
 		set_event(tui, ev, CGTP_UI_EV_NEW, 0);
@@ -1691,7 +1693,7 @@ static void handle_normal_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_eve
 			delete_block(tui, ev);
 		} else {
 			tui->pending_delete = 1;
-			flash_msg(tui, "Press d again to delete this block");
+			flash_msg(tui, T("Press d again to delete this block"));
 		}
 		break;
 	case ':':
@@ -1705,7 +1707,7 @@ static void handle_normal_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_eve
 		if (m)
 			copy_text(tui, m->text, m->len);
 		else
-			flash_msg(tui, "Nothing to copy");
+			flash_msg(tui, T("Nothing to copy"));
 		break;
 	}
 	case '[': switch_adjacent(tui, -1, ev); break;
@@ -1723,7 +1725,7 @@ static void handle_insert_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_eve
 		switch (ch) {
 		case KEY_ENTER:
 			if (tui->busy)
-				flash_msg(tui, "Still generating, press Esc to stop");
+				flash_msg(tui, T("Still generating, press Esc to stop"));
 			else if (tui->editing || !cgtp_input_is_blank(&tui->input))
 				do_submit(tui, ev);
 			break;
@@ -1753,7 +1755,7 @@ static void handle_insert_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_eve
 		if (peek_key(tui)) {
 			cgtp_input_insert(&tui->input, "\n", 1);
 		} else if (tui->busy) {
-			flash_msg(tui, "Still generating, press Esc to stop");
+			flash_msg(tui, T("Still generating, press Esc to stop"));
 		} else if (tui->editing || !cgtp_input_is_blank(&tui->input)) {
 			do_submit(tui, ev);
 		}

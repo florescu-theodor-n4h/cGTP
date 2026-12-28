@@ -8,7 +8,8 @@ test('render', test_render)
 
 test_core = executable('test_core', 'test_core.c',
   include_directories: inc,
-  dependencies: [module_dep, message_dep, stream_dep, api_dep, config_dep, conversation_dep])
+  dependencies: [module_dep, message_dep, stream_dep, api_dep, config_dep, conversation_dep,
+    i18n_dep])
 
 provider_dir = fs.parent(anthropic_mod.full_path())
 
@@ -83,8 +84,10 @@ if sh.found() and readelf.found()
 endif
 
 test('core', test_core,
+  workdir: meson.current_build_dir(),
   env: {
     'CGTP_MODULE_PATH': provider_dir,
     'CGTP_EXAMPLE_CONFIG': meson.project_source_root() / 'data' / 'cgtp.conf.example',
+    'CGTP_LOCALE_DIR': meson.project_source_root() / 'data' / 'locale',
   },
   depends: [anthropic_mod])

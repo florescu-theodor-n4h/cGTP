@@ -3,7 +3,7 @@ tui_mod = shared_library('cgtp_tui',
   'viewer.c',
   name_prefix: '',
   include_directories: inc,
-  dependencies: [module_dep, message_dep, process_dep, ncurses_dep, prettyprint_dep],
+  dependencies: [module_dep, message_dep, process_dep, i18n_dep, ncurses_dep, prettyprint_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

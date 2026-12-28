@@ -59,7 +59,8 @@ cgtp_err cgtp_config_defaults(cgtp_config *cfg)
 	    set_string(&cfg->model, CGTP_DEFAULT_MODEL, strlen(CGTP_DEFAULT_MODEL)) != CGTP_OK ||
 	    set_string(&cfg->theme, "dark", 4) != CGTP_OK ||
 	    set_string(&cfg->clipboard, "auto", 4) != CGTP_OK ||
-	    set_string(&cfg->frontend, "tui", 3) != CGTP_OK) {
+	    set_string(&cfg->frontend, "tui", 3) != CGTP_OK ||
+	    set_string(&cfg->language, "auto", 4) != CGTP_OK) {
 		cgtp_config_free(cfg);
 		return CGTP_ERR_NOMEM;
 	}
@@ -84,6 +85,7 @@ void cgtp_config_free(cgtp_config *cfg)
 	}
 	free(cfg->clipboard);
 	free(cfg->frontend);
+	free(cfg->language);
 	free(cfg->npx_path);
 	free(cfg->mcp_brave_package);
 	free(cfg->mcp_brave_tools);
@@ -175,6 +177,19 @@ static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, c
 			return CGTP_ERR_PARSE;
 		}
 		return set_string(&cfg->clipboard, val, vlen);
+	}
+	if (is_word(key, klen, "language")) {
+		size_t i;
+
+		for (i = 0; i < vlen; i++) {
+			if (!((val[i] >= 'a' && val[i] <= 'z') || (val[i] >= 'A' && val[i] <= 'Z')))
+				break;
+		}
+		if (vlen == 0 || vlen > 10 || i != vlen) {
+			fail(errbuf, errcap, "language must be auto, en or a catalog name like ro", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->language, val, vlen);
 	}
 	if (is_word(key, klen, "frontend")) {
 		if (!is_word(val, vlen, "tui") && !is_word(val, vlen, "x11")) {
@@ -679,6 +694,7 @@ cgtp_err cgtp_config_apply_env(cgtp_config *cfg, char *errbuf, size_t errcap)
 		{ "CGTP_STREAMING", "streaming", NULL },
 		{ "CGTP_DB", "database", NULL },
 		{ "CGTP_FRONTEND", "frontend", NULL },
+		{ "CGTP_LANGUAGE", "language", NULL },
 		{ "ANTHROPIC_BASE_URL", "base_url", "anthropic" },
 		{ "ANTHROPIC_API_KEY", "api_key", "anthropic" },
 		{ "OPENAI_BASE_URL", "base_url", "openai" },

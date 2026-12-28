@@ -188,6 +188,15 @@ The config and database live directly in the home directory because creating
 directories would require POSIX calls; the application code only uses ISO C
 and the libraries listed above.
 
+### Language
+
+`language=auto` (the default) translates the interface when a catalog for
+`LC_ALL`/`LANG` exists; `language=ro` picks one, `language=en` turns it off.
+Catalogs are small gettext `.po` files in `<prefix>/share/cgtp/locale` or
+`$CGTP_LOCALE_DIR`; Romanian ships with cgtp. An entry whose `printf`
+conversions differ from the original is ignored, so a broken catalog cannot
+crash the program.
+
 ### Policy
 
 For shared or family machines, `policy.*` settings in the config file fix
