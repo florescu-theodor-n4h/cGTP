@@ -25,6 +25,19 @@ if xaw_dep.found() and xt_dep.found() and x11_dep.found()
     install_rpath: origin_rpath)
 endif
 
+# Optional web front end (frontend=web), loopback only.
+bittyhttp_dep = dependency('bittyhttp', fallback: ['bittyhttp', 'bittyhttp_dep'],
+  required: get_option('web'), static: false)
+if bittyhttp_dep.found()
+  web_mod = shared_module('cgtp_tui_web', 'web.c',
+    name_prefix: '',
+    include_directories: inc,
+    dependencies: [module_dep, message_dep, bittyhttp_dep],
+    install: true,
+    install_dir: install_libdir,
+    install_rpath: origin_rpath)
+endif
+
 # Optional X11 selection owner for the terminal UI (clipboard=x11 or auto).
 clip_x11_mod = disabler()
 if x11_dep.found()

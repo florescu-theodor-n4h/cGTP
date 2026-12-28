@@ -1,0 +1,7 @@
+[wrap-git]
+url = https://github.com/TheBeef/BittyHTTP.git
+revision = 6e44e5addbe378c17edf60683940fd1342917ac2
+patch_directory = bittyhttp
+
+[provide]
+dependency_names = bittyhttp

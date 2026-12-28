@@ -86,6 +86,13 @@ endif
 if sh.found()
   test('sandbox', sh, args: [files('test_sandbox.sh'), test_sandbox], timeout: 90)
 endif
+python3 = find_program('python3', required: false)
+if python3.found() and bittyhttp_dep.found()
+  test('web', python3,
+    args: [files('test_web.py'), cgtp_exe, files('../tools/mock-anthropic.py')],
+    depends: [cgtp_exe, app_mod, web_mod, anthropic_mod], timeout: 60)
+endif
+
 if sh.found() and readelf.found()
   test('dynamic-linking', sh,
     args: [files('../tools/check-dynamic.sh'), meson.project_build_root()],

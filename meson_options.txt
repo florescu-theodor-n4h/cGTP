@@ -4,3 +4,5 @@ option('tests', type: 'feature', value: 'enabled',
        description: 'Build and register the unit tests')
 option('x11', type: 'feature', value: 'auto',
        description: 'Athena widget front end (needs libXaw, libXt and libX11)')
+option('web', type: 'feature', value: 'auto',
+       description: 'Web front end on the loopback interface (BittyHTTP wrap)')

@@ -2,6 +2,7 @@ build/
 builddir/
 .crush/
 subprojects/prettyprint/
+subprojects/bittyhttp/
 subprojects/packagecache/
 *.db
 *.db-journal
