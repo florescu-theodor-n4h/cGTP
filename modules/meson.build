@@ -32,7 +32,7 @@ git_mod = shared_module('cgtp_tools_git', 'git/git.c',
 ide_mod = shared_module('cgtp_tools_ide', 'ide/ide.c',
   name_prefix: '',
   include_directories: inc,
-  dependencies: [module_dep, message_dep, process_dep, sandbox_dep, expand_dep],
+  dependencies: [module_dep, message_dep, process_dep, sandbox_dep, expand_dep, depgraph_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

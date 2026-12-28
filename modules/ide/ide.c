@@ -10,11 +10,16 @@
  * Approval is given once per command template and once per content of a
  * project script, so "write build_and_test.pl, approve it, run it often"
  * works without repeated questions.
+ *
+ * Order is a dependency graph over templates, scripts and "screenshot": a
+ * node runs only after its ancestors succeeded since the last file change,
+ * or left their artifact behind. ide.after.NODE=A,B adds edges.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "depgraph.h"
 #include "module.h"
 #include "process.h"
 #include "project.h"
@@ -54,6 +59,27 @@ static const struct template templates[] = {
 
 #define NTEMPLATES (sizeof templates / sizeof templates[0])
 
+/* The usual order of the templates, and what each setup step leaves behind,
+ * so work done outside the session (or needing the network) still counts. */
+static const struct {
+	const char *before, *after;
+} default_edges[] = {
+	{ "meson_setup", "meson_compile" }, { "meson_compile", "meson_test" },
+	{ "cmake_setup", "cmake_build" }, { "make", "make_test" },
+	{ "npm_install", "npm_test" }, { "npm_install", "npm_build" },
+	{ "mvn_compile", "mvn_test" }, { "javac", "java" }
+};
+
+static const struct {
+	const char *node, *path;
+	int directory;
+} artifacts[] = {
+	{ "meson_setup", "builddir/build.ninja", 0 },
+	{ "cmake_setup", "builddir/CMakeCache.txt", 0 },
+	{ "npm_install", "node_modules", 1 },
+	{ "javac", "out", 1 }
+};
+
 struct ide {
 	cgtp_tool_host host;
 	int on;
@@ -68,6 +94,8 @@ struct ide {
 	char project[CGTP_PROJECT_PATH_MAX];
 	char approved[MAX_APPROVED][80];
 	size_t napproved;
+	cgtp_depgraph *graph;
+	cgtp_vertex_set done; /* succeeded since the last file change */
 };
 
 static const cgtp_tool_def defs[] = {
@@ -81,7 +109,8 @@ static const cgtp_tool_def defs[] = {
 	{ "ide_run", "Run a standard project command inside the build container: meson_setup, "
 	  "meson_compile, meson_test, make, make_test, cmake_setup, cmake_build, npm_install, "
 	  "npm_test, npm_build, mvn_compile, mvn_test, javac, java, python (the last three need "
-	  "file).",
+	  "file). Steps have prerequisites (setup before compile before test); a refusal lists "
+	  "what to run first.",
 	  "{\"type\":\"object\",\"properties\":{\"template\":{\"type\":\"string\"},"
 	  "\"file\":{\"type\":\"string\"}},\"required\":[\"template\"]}" },
 	{ "ide_script", "Run a project script (.pl, .py or .sh) inside the build container, for "
@@ -171,6 +200,7 @@ struct job {
 	cgtp_buf describe;
 	char *script; /* content of a script, shown for approval */
 	int screenshot;
+	char node[CGTP_DEPGRAPH_NAME_MAX]; /* its vertex in the dependency graph */
 	cgtp_json *input;
 };
 
@@ -179,6 +209,51 @@ static void job_free(struct job *job)
 	cgtp_buf_free(&job->describe);
 	free(job->script);
 	cgtp_json_free(job->input);
+}
+
+/* Non-zero when every ancestor of `node` is satisfied; else `why` lists the
+ * missing ones in the order to run them. */
+static int ready(const struct ide *ide, const char *node, char *why, size_t cap)
+{
+	cgtp_vertex_set satisfied = ide->done;
+	size_t plan[CGTP_DEPGRAPH_MAX];
+	size_t v;
+	size_t n = 0;
+	size_t used;
+	size_t i;
+
+	if (!cgtp_depgraph_find(ide->graph, node, &v))
+		return 1;
+	for (i = 0; i < sizeof artifacts / sizeof artifacts[0]; i++) {
+		char path[CGTP_PROJECT_PATH_MAX + 64];
+		char resolved[CGTP_PROJECT_PATH_MAX];
+		size_t u;
+		FILE *fp;
+
+		if (!cgtp_depgraph_find(ide->graph, artifacts[i].node, &u))
+			continue;
+		snprintf(path, sizeof path, "%s/%s", ide->project, artifacts[i].path);
+		if (artifacts[i].directory) {
+			if (cgtp_sandbox_canonical_dir(path, resolved, sizeof resolved) == CGTP_OK)
+				satisfied |= cgtp_vertex(u);
+		} else if ((fp = fopen(path, "rb")) != NULL) {
+			fclose(fp);
+			satisfied |= cgtp_vertex(u);
+		}
+	}
+	if (cgtp_depgraph_schedule(ide->graph, v, satisfied, plan, &n) != CGTP_OK) {
+		snprintf(why, cap, "Refused: the dependency graph has a cycle");
+		return 0;
+	}
+	if (n == 0)
+		return 1;
+	snprintf(why, cap, "Refused: %s depends on steps not done since the last change. Run "
+	         "in this order:", node);
+	for (i = 0; i < n; i++) {
+		used = strlen(why);
+		snprintf(why + used, cap - used, " %s", cgtp_depgraph_name(ide->graph, plan[i]));
+	}
+	return 0;
 }
 
 /* The program and arguments of an ide_run, ide_script or ide_screenshot
@@ -212,6 +287,7 @@ static int plan(const struct ide *ide, const char *tool, const char *input, stru
 			}
 		}
 		snprintf(job->key, sizeof job->key, "template %s", t->name);
+		snprintf(job->node, sizeof job->node, "%s", t->name);
 	} else if (strcmp(tool, "ide_script") == 0) {
 		const char *path = string_of(job->input, "path");
 		const char *interpreter = path ? interpreter_of(path) : NULL;
@@ -227,6 +303,7 @@ static int plan(const struct ide *ide, const char *tool, const char *input, stru
 		job->argv[job->argc++] = path;
 		snprintf(job->key, sizeof job->key, "script %016llx %016llx", hash(path, strlen(path)),
 		         hash(job->script, len));
+		snprintf(job->node, sizeof job->node, "%s", path);
 	} else {
 		static const char shoot[] =
 			"out=$1; shift; \"$@\" & p=$!; sleep 3; xwd -root -silent | convert xwd:- \"png:$out\"; "
@@ -252,7 +329,10 @@ static int plan(const struct ide *ide, const char *tool, const char *input, stru
 		}
 		job->screenshot = 1;
 		snprintf(job->key, sizeof job->key, "screenshot %016llx", h);
+		snprintf(job->node, sizeof job->node, "screenshot");
 	}
+	if (!ready(ide, job->node, why, cap))
+		return 0;
 	/* The screenshot wrapper is ours; show what the model chose. */
 	for (i = job->screenshot ? 9 : 0; i < job->argc; i++) {
 		cgtp_buf_append_str(&job->describe, i > (job->screenshot ? 9u : 0u) ? " " : "");
@@ -507,7 +587,11 @@ static cgtp_err run_call(struct ide *ide, const char *name, const char *input,
 		remove(screen);
 	err = run(ide, &job, cancelled, cancel_data, out, &res);
 	if (err == CGTP_OK) {
+		size_t v;
+
 		*is_error = res.exit_status != 0 || res.timed_out || res.unisolated;
+		if (cgtp_depgraph_find(ide->graph, job.node, &v))
+			ide->done = *is_error ? ide->done & ~cgtp_vertex(v) : ide->done | cgtp_vertex(v);
 		if (res.unisolated) {
 			cgtp_buf_reset(out);
 			err = cgtp_buf_append_str(out, "Killed: the program was not isolated");
@@ -566,6 +650,8 @@ static cgtp_err ide_call(void *self, const char *name, const char *input,
 		content = cgtp_json_string(cgtp_json_get(in, "content"), &len);
 		if (content &&
 		    cgtp_project_write(ide->project, path, content, len, why, sizeof why) == CGTP_OK) {
+			/* What was built no longer matches the sources. */
+			ide->done = 0;
 			err = cgtp_buf_append_str(out, "Written.");
 		} else {
 			*is_error = 1;
@@ -656,6 +742,7 @@ static cgtp_err ide_command(cgtp_tool_host *host, const char *args, cgtp_buf *re
 		}
 		ide->on = 1;
 		ide->napproved = 0;
+		ide->done = 0;
 		return cgtp_buf_append_str(reply, "on");
 	}
 	if (strcmp(args, "off") == 0) {
@@ -695,6 +782,68 @@ static int image_name_ok(const char *s)
 	return s[strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789./:_-@")] == '\0';
 }
 
+static cgtp_err edge(struct ide *ide, const char *before, const char *after)
+{
+	size_t u;
+	size_t v;
+	cgtp_err err = cgtp_depgraph_vertex(ide->graph, before, &u);
+
+	if (err == CGTP_OK)
+		err = cgtp_depgraph_vertex(ide->graph, after, &v);
+	if (err == CGTP_OK)
+		err = cgtp_depgraph_edge(ide->graph, u, v);
+	return err;
+}
+
+/* The default order plus the ide.after.NODE=A,B settings, which must keep
+ * the graph acyclic. */
+static cgtp_err build_graph(struct ide *ide, const cgtp_toolset_env *env)
+{
+	cgtp_vertex_set cycle = 0;
+	size_t i;
+	size_t used;
+	cgtp_err err = cgtp_depgraph_new(&ide->graph);
+
+	for (i = 0; err == CGTP_OK && i < sizeof default_edges / sizeof default_edges[0]; i++)
+		err = edge(ide, default_edges[i].before, default_edges[i].after);
+	for (i = 0; err == CGTP_OK && i < env->count; i++) {
+		const char *list = env->values[i];
+
+		if (strncmp(env->keys[i], "after.", 6) != 0)
+			continue;
+		while (err == CGTP_OK && *list) {
+			char before[CGTP_DEPGRAPH_NAME_MAX];
+			size_t n;
+
+			list += strspn(list, ", ");
+			n = strcspn(list, ", ");
+			if (n >= sizeof before)
+				return fail(env, "name too long in", env->keys[i]);
+			if (n) {
+				memcpy(before, list, n);
+				before[n] = '\0';
+				err = edge(ide, before, env->keys[i] + 6);
+			}
+			list += n;
+		}
+		if (err != CGTP_OK)
+			return fail(env, "invalid dependency", env->keys[i]);
+	}
+	if (err != CGTP_OK)
+		return err;
+	if (cgtp_depgraph_acyclic(ide->graph, &cycle))
+		return CGTP_OK;
+	snprintf(env->errbuf, env->errcap, "ide.after settings form a cycle through:");
+	for (i = 0; i < cgtp_depgraph_order_of(ide->graph); i++) {
+		if (!(cycle & cgtp_vertex(i)))
+			continue;
+		used = strlen(env->errbuf);
+		snprintf(env->errbuf + used, env->errcap - used, " %s",
+		         cgtp_depgraph_name(ide->graph, i));
+	}
+	return CGTP_ERR_INVALID;
+}
+
 static cgtp_err configure(struct ide *ide, const cgtp_toolset_env *env)
 {
 	const char *container = NULL;
@@ -727,6 +876,8 @@ static cgtp_err configure(struct ide *ide, const cgtp_toolset_env *env)
 			if (n < 1 || n > 3600)
 				return fail(env, "ide.timeout must be 1 to 3600 seconds", NULL);
 			ide->timeout_ms = (int)n * 1000;
+		} else if (strncmp(k, "after.", 6) == 0 && k[6]) {
+			/* Read by build_graph(). */
 		} else {
 			return fail(env, "unknown setting ide.", k);
 		}
@@ -771,7 +922,10 @@ static cgtp_err ide_create(const cgtp_toolset_env *env, cgtp_tool_host **out)
 		return CGTP_ERR_NOMEM;
 	ide->timeout_ms = DEFAULT_TIMEOUT * 1000;
 	err = configure(ide, env);
+	if (err == CGTP_OK)
+		err = build_graph(ide, env);
 	if (err != CGTP_OK) {
+		cgtp_depgraph_free(ide->graph);
 		free(ide);
 		return err;
 	}
@@ -785,6 +939,8 @@ static cgtp_err ide_create(const cgtp_toolset_env *env, cgtp_tool_host **out)
 
 static void ide_destroy(cgtp_tool_host *host)
 {
+	if (host)
+		cgtp_depgraph_free(((struct ide *)host)->graph);
 	free(host);
 }
 

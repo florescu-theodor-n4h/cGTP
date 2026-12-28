@@ -43,6 +43,16 @@ usage_lib = shared_library('cgtp_usage', 'usage.c',
 
 usage_dep = declare_dependency(link_with: usage_lib, include_directories: inc)
 
+# Dependency graphs are written to C11; the project baseline stays C99.
+depgraph_lib = shared_library('cgtp_depgraph', 'depgraph.c',
+  include_directories: inc,
+  override_options: ['c_std=c11'],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+depgraph_dep = declare_dependency(link_with: depgraph_lib, include_directories: inc)
+
 # The platform layer: the only libraries built against POSIX.
 posix_args = ['-D_XOPEN_SOURCE=700']
 

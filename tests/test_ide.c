@@ -177,6 +177,33 @@ static void test_ide_container(const cgtp_toolset_iface *t, const char *root)
 	t->destroy(h);
 }
 
+static void test_ide_graph(const cgtp_toolset_iface *t, const char *root)
+{
+	const char *keys[] = { "container", "root", "after.git.sh" };
+	const char *values[] = { "bwrap", NULL, "build.sh" };
+	const char *cycle_keys[] = { "after.meson_setup" };
+	const char *cycle_values[] = { "meson_test" };
+	cgtp_tool_host *h;
+
+	CHECK(create(t, cycle_keys, cycle_values, 1) == NULL);
+	values[1] = root;
+	h = create(t, keys, values, 3);
+	if (!h)
+		return;
+	command(t, h, "on");
+	CHECK(!needs_approval(h, "ide_run", "{\"template\":\"meson_test\"}"));
+	CHECK(call(h, "ide_run", "{\"template\":\"meson_test\"}") &&
+	      strstr(out.data, "order: meson_setup meson_compile"));
+	CHECK(!call(h, "ide_write", "{\"path\":\"git.sh\",\"content\":\"echo after\\n\"}"));
+	CHECK(call(h, "ide_script", "{\"path\":\"git.sh\"}") && strstr(out.data, "build.sh"));
+	CHECK(!call(h, "ide_script", "{\"path\":\"build.sh\"}"));
+	CHECK(!call(h, "ide_script", "{\"path\":\"git.sh\"}"));
+	/* A change makes the earlier build stale. */
+	CHECK(!call(h, "ide_write", "{\"path\":\"new.txt\",\"content\":\"x\"}"));
+	CHECK(call(h, "ide_script", "{\"path\":\"git.sh\"}"));
+	t->destroy(h);
+}
+
 int main(int argc, char **argv)
 {
 	cgtp_loader *loader = NULL;
@@ -190,10 +217,12 @@ int main(int argc, char **argv)
 	ide = load(loader, "tools_ide");
 	if (ide) {
 		test_ide_files(ide);
-		if (argc > 1 && *argv[1])
+		if (argc > 1 && *argv[1]) {
 			test_ide_container(ide, argv[1]);
-		else
+			test_ide_graph(ide, argv[1]);
+		} else {
 			fprintf(stderr, "bubblewrap unavailable: container cases skipped\n");
+		}
 	}
 	cgtp_loader_free(loader);
 	cgtp_buf_free(&out);

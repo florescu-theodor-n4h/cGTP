@@ -50,6 +50,13 @@ test('modules', find_program('sh'),
   env: {'CGTP_MODULE_PATH': fs.parent(pictures_mod.full_path())},
   depends: [pictures_mod, gpio_mod, console_mod, git_mod])
 
+test_depgraph = executable('test_depgraph', 'test_depgraph.c',
+  include_directories: inc,
+  override_options: ['c_std=c11'],
+  dependencies: [depgraph_dep])
+
+test('depgraph', test_depgraph)
+
 test_ide = executable('test_ide', 'test_ide.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep])
