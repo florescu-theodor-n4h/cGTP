@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
+#include <time.h>
 
 #include "learn.h"
 #include "module.h"
@@ -289,6 +291,83 @@ static void test_gpio_plugins(cgtp_loader *loader, const char *helper)
 	CHECK(iface->create(&env, &h) != CGTP_OK && strstr(errbuf, "capture_dir"));
 }
 
+/* Polls console_read until `want` shows up or about two seconds pass. */
+static int console_shows(const cgtp_tool_host *h, const char *name, const char *want)
+{
+	char input[128];
+	char text[2048];
+	int previewed;
+	int i;
+
+	snprintf(input, sizeof input, "{\"name\":\"%s\"}", name);
+	for (i = 0; i < 40; i++) {
+		struct timespec tick = { 0, 50000000L };
+
+		use(h, "console_read", input, &previewed, text, sizeof text);
+		if (strstr(text, want))
+			return 1;
+		thrd_sleep(&tick, NULL);
+	}
+	fprintf(stderr, "console %s: %s\n", name, text);
+	return 0;
+}
+
+static void test_console(cgtp_loader *loader)
+{
+	char upper[1024];
+	char ticker[1024];
+	const char *keys[] = { "up", "tick" };
+	const char *values[] = { upper, ticker };
+	cgtp_toolset_env env;
+	cgtp_module *mod = NULL;
+	const cgtp_toolset_iface *iface;
+	cgtp_tool_host *h = NULL;
+	char errbuf[256] = "";
+	char text[2048];
+	int previewed;
+
+	snprintf(upper, sizeof upper, "%s/upper", getenv("HOME"));
+	snprintf(ticker, sizeof ticker, "%s/ticker --fast", getenv("HOME"));
+	CHECK(cgtp_loader_open(loader, "tools_console", CGTP_MODULE_TOOLS, CGTP_TOOLSET_IFACE_VERSION,
+	                       &mod) == CGTP_OK);
+	if (!mod)
+		return;
+	iface = cgtp_module_iface(mod);
+	memset(&env, 0, sizeof env);
+	env.keys = keys;
+	env.values = values;
+	env.count = 2;
+	env.errbuf = errbuf;
+	env.errcap = sizeof errbuf;
+	/* Programs must be absolute and controlled by the user or root. */
+	values[0] = "upper --relative";
+	CHECK(iface->create(&env, &h) != CGTP_OK && strstr(errbuf, "console.up"));
+	values[0] = upper;
+	CHECK(iface->create(&env, &h) == CGTP_OK);
+	if (!h) {
+		fprintf(stderr, "console: %s\n", errbuf);
+		return;
+	}
+	CHECK(use(h, "bg_start", "{\"name\":\"nope\"}", &previewed, text, sizeof text) && !previewed);
+	CHECK(!use(h, "bg_start", "{\"name\":\"up\"}", &previewed, text, sizeof text) && previewed &&
+	      strstr(text, "/upper") && strstr(text, "Started"));
+	CHECK(use(h, "console_write", "{\"name\":\"up\",\"line\":\"a\\u001bb\"}", &previewed, text,
+	          sizeof text) && !previewed);
+	CHECK(!use(h, "console_write", "{\"name\":\"up\",\"line\":\"hello\"}", &previewed, text,
+	           sizeof text) && previewed);
+	CHECK(console_shows(h, "up", "UP:hello"));
+	CHECK(!use(h, "pipe", "{\"from\":\"tick\",\"to\":\"up\"}", &previewed, text, sizeof text) &&
+	      previewed && strstr(text, "Connected"));
+	CHECK(use(h, "pipe", "{\"from\":\"up\",\"to\":\"tick\"}", &previewed, text, sizeof text) &&
+	      strstr(text, "loop"));
+	CHECK(!use(h, "bg_start", "{\"name\":\"tick\"}", &previewed, text, sizeof text));
+	CHECK(console_shows(h, "up", "UP:tick 3"));
+	CHECK(!use(h, "bg_list", "{}", &previewed, text, sizeof text) &&
+	      strstr(text, "tick: running, piped to up"));
+	CHECK(!use(h, "bg_stop", "{\"name\":\"tick\"}", &previewed, text, sizeof text) && !previewed);
+	iface->destroy(h);
+}
+
 static void test_pictures(cgtp_loader *loader)
 {
 	/* 2x2, 24 bit, bottom-up: red green / blue white. */
@@ -359,6 +438,8 @@ int main(int argc, char **argv)
 			test_gpio(loader, argv[1]);
 		if (argc > 1)
 			test_gpio_plugins(loader, argv[1]);
+		if (argc > 1)
+			test_console(loader);
 		test_pictures(loader);
 		cgtp_loader_free(loader);
 	}

@@ -21,4 +21,8 @@ printf ':0100000000FF\n:00000001FF\n' >"$dir/fw/good.hex"
 printf ':0100000000FE\n:00000001FF\n' >"$dir/fw/bad.hex"
 printf ':0100000000FF\n:00000001FF\n' >"$dir/fw/a:b.hex"
 printf ':0100000000FF\n:00000001FF\n' >"$dir/outside.hex"
+# Background processes for the console module.
+printf '#!/bin/sh\nwhile read -r l; do echo "UP:$l"; done\n' >"$dir/upper"
+printf '#!/bin/sh\nfor i in 1 2 3; do echo "tick $i"; sleep 0.1; done\nsleep 5\n' >"$dir/ticker"
+chmod 755 "$dir/upper" "$dir/ticker"
 "$1" "$dir/helper"
