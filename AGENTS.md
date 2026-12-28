@@ -81,12 +81,16 @@ See `MODULES.md` for the dependency graph; keep it current.
 | `src/stream.[ch]` | incremental SSE parser, thread-safe queue |
 | `src/message`, `json`, `conversation`, `config`, `storage` | data model, JSON, INI config, SQLite |
 | `src/process.[ch]`, `src/sandbox.[ch]` | platform layer: `posix_spawn`, isolation probe, sandbox verifier |
-| `src/tools.[ch]`, `src/mcp.[ch]`, `src/toolhost.h` | closed tool set, MCP stdio client, worker/tool contract |
+| `src/tools.[ch]`, `src/mcp.[ch]`, `src/toolhost.h` | closed tool set, MCP stdio client, worker/tool and toolset contracts |
+| `src/session.[ch]`, `src/export.[ch]`, `src/i18n.[ch]` | session tools (summary, alerts, stop, subtask), file export (md/rtf/txt), translations |
 | `tui/` | `tui.h` (front end interface), ncurses UI, `render.c`, `highlight.c`, `input.c`, `text.c`, `blocks.c`, `viewer.c`, `clipboard.c` |
-| `tui/x11.c`, `tui/clip_x11.c`, `tui/clipsink.h` | optional Athena front end, X11 selection module and its interface |
+| `tui/x11.c`, `tui/x11_pictures.c`, `tui/clip_x11.c`, `tui/clipsink.h`, `tui/pictures.h` | optional Athena front end and picture window, X11 selection module, their interfaces |
 | `providers/provider.h`, `providers/http.[ch]` | provider ABI, shared libcurl transport |
-| `providers/anthropic/`, `providers/openai/` | main provider (with tools), secondary OpenAI-compatible provider |
-| `tests/` | `test_core`, `test_render`, `test_storage`, `test_process`, `test_tools`, `test_sandbox.sh`, `test_clip_x11` |
+| `providers/anthropic/`, `providers/openai/` | main provider (with tools and thinking), secondary OpenAI-compatible provider |
+| `modules/gpio/` | hardware tool module: core plus `pins`, `uart`, `bus`, `media`, `avr` plugins |
+| `modules/console/`, `modules/git/`, `modules/ml/`, `modules/pictures/` | background processes, shared-file editing, learning loops (`learn.c` is a plain library), picture decoders |
+| `data/locale/` | translation catalogs (`.po`) |
+| `tests/` | `test_core`, `test_render`, `test_storage`, `test_export`, `test_process`, `test_tools`, `test_modules.sh`, `test_network.sh`, `test_sandbox.sh`, `test_clip_x11` |
 | `subprojects/` | `prettyprint.wrap` and its Meson overlay |
 | `docs/TIMELINE.md` | project history by phase |
 

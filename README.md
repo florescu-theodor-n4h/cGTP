@@ -306,6 +306,41 @@ exec bwrap --unshare-all --die-with-parent --new-session \
   /usr/bin/python3
 ```
 
+### Tool modules
+
+Optional modules add more tools: `tool_modules=gpio,console,git,ml`, each
+with `<module>.<key>=<value>` settings (a setting for a module that is not
+listed is an error). `/<module>` shows its state. Every program a module
+starts must be absolute and owned by you or root, in directories nobody else
+can write to.
+
+**gpio**: hardware through your helper program (`gpio.helper`), which
+cgtp runs as `helper OPERATION ARGS...`. Nothing is sent unless
+`gpio.armed=true`, everything that changes the world needs approval and is
+rate limited (`gpio.max_writes_per_minute`, default 20).
+
+| Plugin | Settings | Tools |
+| --- | --- | --- |
+| pins | `read_pins=17,27`, `write_pins=22:0-1`, `safe_state=22:0` | `gpio_read`, `gpio_write` |
+| uart | `serial_ports=uno`, `serial_max=64` | `serial_send`, `serial_read` |
+| bus | `i2c_devices=1:0x48`, `i3c_devices=0:0x08` | `i2c_transfer`, `i3c_transfer` (32 bytes, writes approved) |
+| media | `i2s_devices=mic0`, `cameras=cam0`, `camera_formats=jpeg,png`, `capture_dir=DIR` | `i2s_capture`, `camera_capture` (file names chosen by cgtp) |
+| avr | `flasher=/usr/bin/avrdude`, `firmware_dir=DIR`, `avr_boards=uno:atmega328p:/dev/ttyACM0[:baud[:programmer]]` | `avr_flash`: Intel HEX checked record by record, flash memory only, never fuses |
+
+**console**: background processes you register, e.g.
+`console.uart0=/opt/hw/uart-bridge uno 115200`. The model can start them,
+read their console, write lines and `pipe` one into another (no loops).
+`console.require_isolation=true` kills a process that is not sandboxed.
+
+**git**: `git.repo=DIR`. You share files with `/git share FILE`; the model
+reads them with a version, and a write is refused if you changed the file
+since. Writes show a diff for approval; commits include only shared files.
+Hooks, fsmonitor, external diff and pagers are disabled.
+
+**ml**: `ml_linear_fit` (ridge regression) and `ml_q_learning`, which
+runs an environment program in your sandbox and learns from the model it
+prints (`start S`, `T s a p s2 r done`).
+
 ## Architecture
 
 See [MODULES.md](MODULES.md) for the dependency graphs, contracts and

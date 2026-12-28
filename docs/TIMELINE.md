@@ -86,6 +86,23 @@ what was actually run.
   context, search, edit, delete, drafts and per-chat model across a
   restart); new tests clean under valgrind.
 
+## Phase 8: Robustness, modules and collaboration (2026-12-28)
+
+- Network brownouts: automatic retries before the first token, resumable
+  replies (Ctrl+R), tested against a deliberately flaky local server.
+- Export to Markdown, text and hand-written RTF; window state and Ctrl+Z
+  suspend; summaries (schema 4); thinking with automatic fallback; session
+  tools (alerts with sounds, stop, suggested deletion, subtasks).
+- Policy settings (restricted mode, age rating, locks) and translations
+  with format-checked catalogs (Romanian ships).
+- Tool modules through a toolset contract: gpio (pins, UART, I2C/I3C, I2S,
+  cameras, AVR flashing), console (registered processes and pipes), git
+  (shared files with optimistic concurrency), ml (regression, Q-learning on
+  sandboxed environments); picture decoding for the X11 front end.
+- Verified: 11 test suites (helpers and processes are real, hardware is a
+  logging stand-in); the new tests are clean under valgrind; release build
+  without warnings.
+
 ## Decisions worth remembering
 
 - Data lives in `~/.cgtp.conf` and `~/.cgtp.db`: creating directories needs
