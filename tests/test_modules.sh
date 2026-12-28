@@ -14,4 +14,11 @@ cp "$2" "$dir/helper"
 chmod 755 "$dir/helper"
 HOME="$dir"
 export HOME
+# A capture directory and firmware for the gpio plugins.
+mkdir "$dir/cap" "$dir/fw"
+chmod 755 "$dir/cap" "$dir/fw"
+printf ':0100000000FF\n:00000001FF\n' >"$dir/fw/good.hex"
+printf ':0100000000FE\n:00000001FF\n' >"$dir/fw/bad.hex"
+printf ':0100000000FF\n:00000001FF\n' >"$dir/fw/a:b.hex"
+printf ':0100000000FF\n:00000001FF\n' >"$dir/outside.hex"
 "$1" "$dir/helper"

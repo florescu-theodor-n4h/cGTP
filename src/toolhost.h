@@ -44,7 +44,7 @@ typedef struct cgtp_tool_host {
  * The application hands each module its own settings: config lines
  * "<module>.<key>=<value>", with the prefix removed.
  */
-#define CGTP_TOOLSET_IFACE_VERSION 1u
+#define CGTP_TOOLSET_IFACE_VERSION 2u
 
 typedef struct cgtp_toolset_env {
 	const char *const *keys;
@@ -62,6 +62,12 @@ typedef struct cgtp_toolset_iface {
 	/* `*out` stays valid until destroy(). Runs on the UI thread. */
 	cgtp_err (*create)(const cgtp_toolset_env *env, cgtp_tool_host **out);
 	void (*destroy)(cgtp_tool_host *host);
+	/*
+	 * Optional (may be NULL): the user typed "/<name> <args>". Runs on the
+	 * UI thread, possibly while the worker is inside call(), so shared
+	 * state needs a lock. The reply is shown to the user as plain text.
+	 */
+	cgtp_err (*command)(cgtp_tool_host *host, const char *args, cgtp_buf *reply);
 } cgtp_toolset_iface;
 
 #ifdef __cplusplus

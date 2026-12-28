@@ -132,6 +132,35 @@ cgtp_err cgtp_sandbox_trusted_program(const char *path, char *resolved, size_t r
 	return CGTP_OK;
 }
 
+cgtp_err cgtp_sandbox_trusted_dir(const char *path, char *resolved, size_t resolved_cap,
+                                  char *reason, size_t reason_cap)
+{
+	char real[PATH_MAX];
+
+	if (!path || !plain_path(path) || !realpath(path, real))
+		return refuse(reason, reason_cap, "'%s' must be a plain absolute path to a directory",
+		              path ? path : "");
+	if (!trusted(real, 1) || !trusted_ancestors(real))
+		return refuse(reason, reason_cap, "'%s' must be owned by you or root and writable by nobody else",
+		              real);
+	if (strlen(real) >= resolved_cap)
+		return refuse(reason, reason_cap, "path too long%s", "");
+	strcpy(resolved, real);
+	return CGTP_OK;
+}
+
+int cgtp_sandbox_file_in(const char *dir, const char *path, char *resolved, size_t resolved_cap)
+{
+	char real[PATH_MAX];
+	struct stat st;
+
+	if (!dir || !path || !realpath(path, real) || !inside(dir, real) || stat(real, &st) != 0 ||
+	    !S_ISREG(st.st_mode) || strlen(real) >= resolved_cap)
+		return 0;
+	strcpy(resolved, real);
+	return 1;
+}
+
 cgtp_err cgtp_sandbox_check_paths(const char *launcher, char *resolved, size_t resolved_cap,
                                   char *dir, size_t dir_cap, char *reason, size_t reason_cap)
 {

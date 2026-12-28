@@ -782,6 +782,31 @@ static void cmd_help(struct app *app)
 
 static void save_file(struct app *app, const char *path, const char *content, int overwrite);
 
+/* "/<module> args" goes to the tool module of that name, if it takes commands. */
+static int module_command(struct app *app, const char *name, const char *args)
+{
+	size_t i;
+
+	for (i = 0; i < app->ntoolsets; i++) {
+		const cgtp_toolset_iface *t = app->toolsets[i];
+		cgtp_buf reply;
+		cgtp_err err;
+
+		if (!t->command || strcmp(t->name, name) != 0)
+			continue;
+		cgtp_buf_init(&reply);
+		err = t->command(app->toolhosts[i], args, &reply);
+		if (err != CGTP_OK)
+			notice(app, "%s: %s", name, cgtp_strerror(err));
+		else
+			app->ui->add_message(app->tui, CGTP_UI_INFO, reply.data ? reply.data : "", reply.len,
+			                     time(NULL));
+		cgtp_buf_free(&reply);
+		return 1;
+	}
+	return 0;
+}
+
 static void handle_command(struct app *app, const char *line)
 {
 	const char *arg = line;
@@ -873,6 +898,8 @@ static void handle_command(struct app *app, const char *line)
 			save_file(app, arg, NULL, cmd[5] == '!');
 	} else if (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0) {
 		app->quit = 1;
+	} else if (module_command(app, cmd + 1, arg)) {
+		/* handled by a tool module */
 	} else {
 		notice(app, "Unknown command '%s'. Type /help for the list of commands.", cmd);
 	}

@@ -251,7 +251,7 @@ static cgtp_err ml_create(const cgtp_toolset_env *env, cgtp_tool_host **out)
 	return CGTP_OK;
 }
 
-static const cgtp_toolset_iface ml_iface = { "ml", ml_create, ml_destroy };
+static const cgtp_toolset_iface ml_iface = { "ml", ml_create, ml_destroy, NULL };
 
 static const cgtp_module_info ml_info = {
 	CGTP_MODULE_ABI_VERSION,

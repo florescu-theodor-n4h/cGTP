@@ -59,6 +59,15 @@ CGTP_API int cgtp_sandbox_answer_ok(const char *answer);
 CGTP_API cgtp_err cgtp_sandbox_trusted_program(const char *path, char *resolved, size_t resolved_cap,
                                                char *reason, size_t reason_cap);
 
+/* The same rules for a directory (captures, firmware). */
+CGTP_API cgtp_err cgtp_sandbox_trusted_dir(const char *path, char *resolved, size_t resolved_cap,
+                                           char *reason, size_t reason_cap);
+
+/* Non-zero when `path` resolves to a regular file directly inside `dir`
+ * (itself resolved); the resolved file goes to `resolved`. */
+CGTP_API int cgtp_sandbox_file_in(const char *dir, const char *path, char *resolved,
+                                  size_t resolved_cap);
+
 #ifdef __cplusplus
 }
 #endif

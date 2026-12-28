@@ -200,6 +200,95 @@ static void test_gpio(cgtp_loader *loader, const char *helper)
 	CHECK(log[0] == '\0');
 }
 
+static void test_gpio_plugins(cgtp_loader *loader, const char *helper)
+{
+	char capture_dir[1024];
+	char firmware_dir[1024];
+	const char *keys[] = { "helper", "armed", "serial_ports", "i2c_devices", "cameras",
+	                       "capture_dir", "camera_formats", "flasher", "firmware_dir", "avr_boards" };
+	const char *values[] = { helper, "true", "uno", "1:0x48", "cam0", capture_dir, "png,jpeg",
+	                         helper, firmware_dir, "uno:atmega328p:/dev/ttyACM0" };
+	cgtp_toolset_env env;
+	cgtp_module *mod = NULL;
+	const cgtp_toolset_iface *iface;
+	cgtp_tool_host *h = NULL;
+	cgtp_buf reply;
+	char errbuf[256] = "";
+	char text[2048];
+	char log[4096];
+	char path[1024];
+	int previewed;
+
+	snprintf(capture_dir, sizeof capture_dir, "%s/cap", getenv("HOME"));
+	snprintf(firmware_dir, sizeof firmware_dir, "%s/fw", getenv("HOME"));
+	snprintf(path, sizeof path, "%s/cgtp-gpio.log", getenv("HOME"));
+	remove(path);
+	CHECK(cgtp_loader_open(loader, "tools_gpio", CGTP_MODULE_TOOLS, CGTP_TOOLSET_IFACE_VERSION,
+	                       &mod) == CGTP_OK);
+	if (!mod)
+		return;
+	iface = cgtp_module_iface(mod);
+	memset(&env, 0, sizeof env);
+	env.keys = keys;
+	env.values = values;
+	env.count = 10;
+	env.errbuf = errbuf;
+	env.errcap = sizeof errbuf;
+	CHECK(iface->create(&env, &h) == CGTP_OK);
+	if (!h) {
+		fprintf(stderr, "gpio: %s\n", errbuf);
+		return;
+	}
+
+	CHECK(!use(h, "serial_read", "{\"port\":\"uno\",\"max_bytes\":64}", &previewed, text,
+	           sizeof text) && !previewed && strstr(text, "hello from uno"));
+	CHECK(use(h, "serial_read", "{\"port\":\"uno\",\"max_bytes\":99999}", &previewed, text,
+	          sizeof text));
+	CHECK(!use(h, "i2c_transfer", "{\"bus\":1,\"address\":72,\"read\":2}", &previewed, text,
+	           sizeof text) && !previewed && strstr(text, "aa bb"));
+	CHECK(!use(h, "i2c_transfer", "{\"bus\":1,\"address\":72,\"write\":[1,255]}", &previewed, text,
+	           sizeof text) && previewed && strstr(text, "I2C write to 1:0x48: 01 ff"));
+	CHECK(use(h, "i2c_transfer", "{\"bus\":1,\"address\":80,\"read\":1}", &previewed, text,
+	          sizeof text) && strstr(text, "not a listed device"));
+	CHECK(use(h, "i2c_transfer", "{\"bus\":1,\"address\":72,\"write\":[256]}", &previewed, text,
+	          sizeof text));
+	CHECK(!use(h, "camera_capture", "{\"camera\":\"cam0\",\"format\":\"png\",\"width\":64,"
+	           "\"height\":48}", &previewed, text, sizeof text) && previewed &&
+	      strstr(text, "file: ") && strstr(text, "/cap/cgtp-capture-") && strstr(text, ".png"));
+	CHECK(use(h, "camera_capture", "{\"camera\":\"cam0\",\"format\":\"bmp\"}", &previewed, text,
+	          sizeof text));
+	CHECK(!use(h, "avr_flash", "{\"board\":\"uno\",\"firmware\":\"good.hex\"}", &previewed, text,
+	           sizeof text) && previewed && strstr(text, "flash 1 bytes to board 'uno'") &&
+	      strstr(text, "avrdude done"));
+	CHECK(use(h, "avr_flash", "{\"board\":\"uno\",\"firmware\":\"bad.hex\"}", &previewed, text,
+	          sizeof text) && strstr(text, "not a valid Intel HEX"));
+	CHECK(use(h, "avr_flash", "{\"board\":\"uno\",\"firmware\":\"a:b.hex\"}", &previewed, text,
+	          sizeof text));
+	CHECK(use(h, "avr_flash", "{\"board\":\"uno\",\"firmware\":\"../outside.hex\"}", &previewed,
+	          text, sizeof text));
+	CHECK(use(h, "avr_flash", "{\"board\":\"mega\",\"firmware\":\"good.hex\"}", &previewed, text,
+	          sizeof text) && strstr(text, "unknown board"));
+	CHECK(iface->command != NULL);
+	cgtp_buf_init(&reply);
+	CHECK(iface->command(h, "", &reply) == CGTP_OK && reply.data && strstr(reply.data, "ARMED") &&
+	      strstr(reply.data, "avr_flash") == NULL && strstr(reply.data, "Flash an Intel HEX"));
+	cgtp_buf_free(&reply);
+	iface->destroy(h);
+
+	read_log(log, sizeof log);
+	CHECK(strstr(log, "serial-read uno 64 1000\n") && strstr(log, "i2c 1 0x48 2 []\n"));
+	CHECK(strstr(log, "i2c 1 0x48 0 [01 ff ]\n") && strstr(log, "camera cam0 png 64 48\n"));
+	CHECK(strstr(log, "flash -p atmega328p -c arduino -P /dev/ttyACM0 -b 115200 -U flash:w:") &&
+	      strstr(log, "/fw/good.hex:i\n"));
+	CHECK(!strstr(log, "bad.hex") && !strstr(log, "outside") && !strstr(log, "a:b"));
+	if (failures)
+		fprintf(stderr, "helper log:\n%s", log);
+
+	/* Cameras without a capture directory are a configuration error. */
+	env.count = 5;
+	CHECK(iface->create(&env, &h) != CGTP_OK && strstr(errbuf, "capture_dir"));
+}
+
 static void test_pictures(cgtp_loader *loader)
 {
 	/* 2x2, 24 bit, bottom-up: red green / blue white. */
@@ -268,6 +357,8 @@ int main(int argc, char **argv)
 	if (loader) {
 		if (argc > 1)
 			test_gpio(loader, argv[1]);
+		if (argc > 1)
+			test_gpio_plugins(loader, argv[1]);
 		test_pictures(loader);
 		cgtp_loader_free(loader);
 	}

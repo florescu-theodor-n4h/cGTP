@@ -1,7 +1,8 @@
 # Optional modules, each loaded at runtime only when configured.
 
 # Hardware access through a user supplied helper, under strict limits.
-gpio_mod = shared_module('cgtp_tools_gpio', 'gpio/gpio.c',
+gpio_mod = shared_module('cgtp_tools_gpio', 'gpio/gpio.c', 'gpio/pins.c', 'gpio/uart.c',
+  'gpio/bus.c', 'gpio/media.c', 'gpio/avr.c',
   name_prefix: '',
   include_directories: inc,
   dependencies: [module_dep, message_dep, process_dep, sandbox_dep],
