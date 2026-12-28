@@ -27,6 +27,12 @@ test_storage = executable('test_storage', 'test_storage.c',
 
 test('storage', test_storage, workdir: meson.current_build_dir())
 
+test_export = executable('test_export', 'test_export.c',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, conversation_dep, export_dep])
+
+test('export', test_export, workdir: meson.current_build_dir())
+
 test_process = executable('test_process', 'test_process.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, process_dep])

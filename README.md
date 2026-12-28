@@ -111,6 +111,7 @@ a fenced code block. Keys are vim-inspired:
 | `e` | edit the block in the input area: Enter saves, Esc cancels |
 | `dd` | delete the block (a message without blocks is removed) |
 | `:` | command line: `:q`, `:y`, `:e`, `:d`, `:view`, `:noh`, or any `/command` without the slash, e.g. `:model NAME` |
+| `:w FILE` | save the pinned or current blocks (a single code block is saved as plain code); `:wr FILE` the last reply, `:wa FILE` the whole chat; `.md` keeps Markdown, `.rtf` writes a small RTF document, anything else plain text; `:w!` overwrites |
 | `/` | search blocks; `n` / `N` repeat |
 | `[` / `]` | previous / next conversation |
 | `i`, `a`, Backspace | back to the input |

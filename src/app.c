@@ -17,6 +17,7 @@
 #include "build_config.h"
 #include "config.h"
 #include "conversation.h"
+#include "export.h"
 #include "provider.h"
 #include "storage.h"
 #include "tools.h"
@@ -514,6 +515,8 @@ static void cmd_help(struct app *app)
 	     "- `Ctrl+Y` copy the last code block, `Ctrl+C` stop or quit");
 }
 
+static void save_file(struct app *app, const char *path, const char *content, int overwrite);
+
 static void handle_command(struct app *app, const char *line)
 {
 	const char *arg = line;
@@ -579,6 +582,11 @@ static void handle_command(struct app *app, const char *line)
 			start_request(app, 1);
 		else
 			notice(app, "Nothing to retry: the last reply is complete. Use /continue to extend it.");
+	} else if (strcmp(cmd, "/save") == 0 || strcmp(cmd, "/save!") == 0) {
+		if (!*arg)
+			notice(app, "Usage: /save FILE (.md, .rtf or text; /save! overwrites)");
+		else
+			save_file(app, arg, NULL, cmd[5] == '!');
 	} else if (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0) {
 		app->quit = 1;
 	} else {
@@ -621,6 +629,29 @@ static void edit_block(struct app *app, const cgtp_ui_event *ev)
 	app->conv->updated = now;
 	show_conversation(app);
 	refresh_list(app);
+}
+
+/* Saves `content` (Markdown), or the whole chat when NULL, to `path`. */
+static void save_file(struct app *app, const char *path, const char *content, int overwrite)
+{
+	cgtp_export_format fmt = cgtp_export_format_for(path);
+	char resolved[4096];
+	cgtp_buf out;
+	cgtp_err err;
+
+	cgtp_buf_init(&out);
+	err = content ? cgtp_export_text(content, strlen(content), fmt, &out) :
+	                cgtp_export_conversation(app->conv, fmt, &out);
+	if (err == CGTP_OK)
+		err = cgtp_export_write(path, out.data ? out.data : "", out.len, overwrite, resolved,
+		                        sizeof resolved);
+	if (err == CGTP_OK)
+		notice(app, "Saved %zu bytes to %s", out.len, resolved);
+	else if (err == CGTP_ERR_BUSY)
+		notice(app, "%s already exists. Add ! to overwrite it (:w! FILE).", resolved);
+	else
+		notice(app, "Error: could not save to %s: %s", path, cgtp_strerror(err));
+	cgtp_buf_free(&out);
 }
 
 static void handle_submit(struct app *app, const char *text, const char *context)
@@ -672,6 +703,9 @@ static void handle_event(struct app *app, const cgtp_ui_event *ev)
 		break;
 	case CGTP_UI_EV_APPROVAL:
 		cgtp_api_answer(app->api, ev->id != 0);
+		break;
+	case CGTP_UI_EV_SAVE:
+		save_file(app, ev->text, ev->context, ev->id != 0);
 		break;
 	case CGTP_UI_EV_CANCEL:
 		if (app->awaiting)

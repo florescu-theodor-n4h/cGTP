@@ -93,11 +93,20 @@ storage_lib = shared_library('cgtp_storage', 'storage.c',
 
 storage_dep = declare_dependency(link_with: storage_lib, include_directories: inc)
 
+export_lib = shared_library('cgtp_export', 'export.c',
+  include_directories: inc,
+  dependencies: [module_dep, conversation_dep, message_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+export_dep = declare_dependency(link_with: export_lib, include_directories: inc)
+
 app_mod = shared_library('cgtp_app', 'app.c',
   name_prefix: '',
   include_directories: inc,
   dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep, storage_dep,
-    tools_dep],
+    tools_dep, export_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

@@ -1084,12 +1084,14 @@ static void toggle_mark(cgtp_tui *tui)
 	tui->dirty = 1;
 }
 
-/*
- * Joins the pinned blocks, or the current one when nothing is pinned. With
- * `as_context` the source is labelled by speaker; otherwise code blocks
- * lose their fences so they paste cleanly.
- */
-static char *gather_blocks(cgtp_tui *tui, int as_context, size_t *len)
+enum gather_mode {
+	GATHER_COPY,    /* code blocks lose their fences so they paste cleanly */
+	GATHER_CONTEXT, /* source labelled by speaker, pinned blocks only */
+	GATHER_SOURCE   /* Markdown source as written */
+};
+
+/* Joins the pinned blocks, or the current one when nothing is pinned. */
+static char *gather_blocks(cgtp_tui *tui, enum gather_mode mode, size_t *len)
 {
 	size_t marked = count_marked(tui);
 	size_t cap = 1;
@@ -1098,7 +1100,7 @@ static char *gather_blocks(cgtp_tui *tui, int as_context, size_t *len)
 	size_t j;
 	char *out;
 
-	if (!marked && (as_context || !current_block(tui)))
+	if (!marked && (mode == GATHER_CONTEXT || !current_block(tui)))
 		return NULL;
 	for (i = 0; i < tui->nmsgs; i++)
 		cap += tui->msgs[i].len + tui->msgs[i].nblocks * 20;
@@ -1114,13 +1116,13 @@ static char *gather_blocks(cgtp_tui *tui, int as_context, size_t *len)
 
 			if (marked ? !m->blocks[j].marked : (i != tui->sel_msg || j != tui->sel_blk))
 				continue;
-			if (!as_context)
+			if (mode == GATHER_COPY)
 				cgtp_block_body(m->text, &m->blocks[j].src, &off, &l);
 			if (n > 0) {
 				memcpy(out + n, "\n\n", 2);
 				n += 2;
 			}
-			if (as_context) {
+			if (mode == GATHER_CONTEXT) {
 				const char *who = m->role == CGTP_UI_USER ? "[user]\n" : "[assistant]\n";
 
 				memcpy(out + n, who, strlen(who));
@@ -1139,7 +1141,7 @@ static char *gather_blocks(cgtp_tui *tui, int as_context, size_t *len)
 static void copy_selection(cgtp_tui *tui)
 {
 	size_t len = 0;
-	char *text = gather_blocks(tui, 0, &len);
+	char *text = gather_blocks(tui, GATHER_COPY, &len);
 
 	if (text)
 		copy_text(tui, text, len);
@@ -1151,7 +1153,7 @@ static void copy_selection(cgtp_tui *tui)
 static void open_viewer(cgtp_tui *tui)
 {
 	size_t len = 0;
-	char *text = gather_blocks(tui, 0, &len);
+	char *text = gather_blocks(tui, GATHER_COPY, &len);
 
 	if (!text || cgtp_viewer_set(&tui->viewer, "", text, len) != CGTP_OK) {
 		flash_msg(tui, "Nothing to show");
@@ -1350,6 +1352,56 @@ static void search(cgtp_tui *tui, int dir)
 	flash_msg(tui, "Not found: %s", tui->query);
 }
 
+/*
+ * :w FILE   the pinned or current blocks (one code block: just the code)
+ * :wr FILE  the last reply
+ * :wa FILE  the whole conversation
+ * A '!' after the command allows overwriting an existing file.
+ */
+static void save_command(cgtp_tui *tui, const char *line, cgtp_ui_event *ev)
+{
+	const char *space = strchr(line, ' ');
+	const char *path = space + strspn(space, " ");
+	size_t cmd_len = (size_t)(space - line);
+	int force = line[cmd_len - 1] == '!';
+	size_t base = cmd_len - (size_t)force;
+	char *content = NULL;
+
+	if (!*path || base > 2 || (base == 2 && line[1] != 'a' && line[1] != 'r')) {
+		flash_msg(tui, "Use :w FILE, :wr FILE or :wa FILE (add ! to overwrite)");
+		return;
+	}
+	if (base == 1) {
+		size_t len = 0;
+		struct view_block *b = current_block(tui);
+		int one_code = count_marked(tui) == 0 && b && b->src.code;
+
+		content = gather_blocks(tui, one_code ? GATHER_COPY : GATHER_SOURCE, &len);
+		if (!content) {
+			flash_msg(tui, "No block selected (Esc, then j/k)");
+			return;
+		}
+	} else if (line[1] == 'r') {
+		struct view_msg *m = last_assistant(tui);
+
+		if (!m || !(content = malloc(m->len + 1))) {
+			flash_msg(tui, "No reply to save");
+			return;
+		}
+		memcpy(content, m->text, m->len + 1);
+	}
+	free(tui->event_text);
+	tui->event_text = malloc(strlen(path) + 1);
+	if (!tui->event_text) {
+		free(content);
+		return;
+	}
+	strcpy(tui->event_text, path);
+	free(tui->event_context);
+	tui->event_context = content;
+	set_event(tui, ev, CGTP_UI_EV_SAVE, force);
+}
+
 static void run_cmdline(cgtp_tui *tui, cgtp_ui_event *ev)
 {
 	const char *line = tui->cmd.buf ? tui->cmd.buf : "";
@@ -1381,6 +1433,8 @@ static void run_cmdline(cgtp_tui *tui, cgtp_ui_event *ev)
 		delete_block(tui, ev);
 	} else if (strcmp(line, "noh") == 0) {
 		clear_marks(tui);
+	} else if (line[0] == 'w' && strchr(line, ' ')) {
+		save_command(tui, line, ev);
 	} else {
 		free(tui->event_text);
 		tui->event_text = malloc(tui->cmd.len + 2);
@@ -1477,7 +1531,7 @@ static void do_submit(cgtp_tui *tui, cgtp_ui_event *ev)
 	free(tui->event_context);
 	tui->event_context = NULL;
 	if (tui->event_text[0] != '/' && count_marked(tui) > 0) {
-		tui->event_context = gather_blocks(tui, 1, NULL);
+		tui->event_context = gather_blocks(tui, GATHER_CONTEXT, NULL);
 		if (!tui->event_context) {
 			flash_msg(tui, "Out of memory");
 			return;

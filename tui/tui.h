@@ -39,7 +39,10 @@ typedef enum cgtp_ui_event_type {
 	CGTP_UI_EV_DELETE,  /* id: conversation to delete */
 	/* message, offset, length: a block; text: replacement, NULL to delete */
 	CGTP_UI_EV_EDIT_BLOCK,
-	CGTP_UI_EV_APPROVAL /* id: non-zero when the user allowed the request */
+	CGTP_UI_EV_APPROVAL, /* id: non-zero when the user allowed the request */
+	/* text: file name; context: content to save, NULL for the whole chat;
+	 * id: non-zero to overwrite an existing file */
+	CGTP_UI_EV_SAVE
 } cgtp_ui_event_type;
 
 typedef struct cgtp_ui_event {
