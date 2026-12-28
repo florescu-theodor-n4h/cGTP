@@ -299,13 +299,31 @@ static void cancel_action(Widget w, XEvent *e, String *params, Cardinal *n)
 	request(instance, instance->approval ? CGTP_UI_EV_APPROVAL : CGTP_UI_EV_CANCEL, 0);
 }
 
+/*
+ * WM_PROTOCOLS also carries pings and focus offers, so only a real close
+ * request may quit; pings are echoed back or the window manager reports the
+ * program as hung.
+ */
 static void quit_action(Widget w, XEvent *e, String *params, Cardinal *n)
 {
-	(void)w;
-	(void)e;
+	Display *d = XtDisplay(w);
+	Atom message;
+
 	(void)params;
 	(void)n;
-	request(instance, CGTP_UI_EV_QUIT, 0);
+	if (e->type != ClientMessage || e->xclient.format != 32)
+		return;
+	message = (Atom)e->xclient.data.l[0];
+	if (message == XInternAtom(d, "WM_DELETE_WINDOW", False)) {
+		request(instance, CGTP_UI_EV_QUIT, 0);
+	} else if (message == XInternAtom(d, "_NET_WM_PING", False)) {
+		XEvent pong = *e;
+
+		pong.xclient.window = DefaultRootWindow(d);
+		XSendEvent(d, pong.xclient.window, False,
+		           SubstructureNotifyMask | SubstructureRedirectMask, &pong);
+		XFlush(d);
+	}
 }
 
 static XtActionsRec actions[] = {
