@@ -1,0 +1,66 @@
+diff --git a/src/SocketsCon.c b/src/SocketsCon.c
+index 97964cd..a2e9c5b 100644
+--- a/src/SocketsCon.c
++++ b/src/SocketsCon.c
+@@ -54,6 +54,7 @@
+ #define CONNECT_TIMEOUT 10000   // How long do we wait before giving up on a connect() (ms)
+ #define PORT_STR_SIZE   8       // Size of the buffer used to convert a port number to a string
+ #define LISTEN_BACKLOG  5       // The backlog passed to listen()
++#define WRITE_STALL_TIMEOUT 3000 // How long a client may not read before we hang up (ms)
+ 
+ /*** MACROS                   ***/
+ 
+@@ -588,26 +589,51 @@ bool SocketsCon_Write(struct SocketCon *Con,const void *buf,int num)
+     int retVal;
+     int BytesSent;
+     const uint8_t *OutputPos;
++    uint32_t StallStart;
+ 
+     if(Con->State!=e_ConnectState_Connected)
+         return false;
+ 
+     BytesSent=0;
+     OutputPos=buf;
++    StallStart=0;
+     while(BytesSent<num)
+     {
+         retVal=write(Con->SocketFD,OutputPos,num-BytesSent);
+         Con->Last_errno=errno;
+         if(retVal<0)
+         {
+-            /* If it was busy, try again */
+-            if(Con->Last_errno==EAGAIN)
++            if(Con->Last_errno==EINTR)
+                 continue;
+ 
++            /* The client is not reading.  Wait for room, but give up on a
++               client that makes no progress so it can not hold the server
++               (cGTP patch). */
++            if(Con->Last_errno==EAGAIN || Con->Last_errno==EWOULDBLOCK)
++            {
++                fd_set wset;
++                struct timeval tv;
++
++                if(StallStart==0)
++                    StallStart=SocketsCon_Get1mSecCounter();
++                if(SocketsCon_Get1mSecCounter()-StallStart>WRITE_STALL_TIMEOUT)
++                {
++                    PRIV_SocketsCon_Error(Con,e_ConnectError_WriteTX_SOCKET_ERROR);
++                    return false;
++                }
++                FD_ZERO(&wset);
++                FD_SET(Con->SocketFD,&wset);
++                tv.tv_sec=0;
++                tv.tv_usec=100000;
++                select(Con->SocketFD+1,NULL,&wset,NULL,&tv);
++                continue;
++            }
++
+             /* Real error */
+             PRIV_SocketsCon_Error(Con,e_ConnectError_WriteTX_SOCKET_ERROR);
+             return false;
+         }
++        StallStart=0;
+         BytesSent+=retVal;
+         OutputPos+=retVal;
+     }
