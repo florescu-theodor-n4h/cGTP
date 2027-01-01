@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define CGTP_TUI_IFACE_VERSION 3u
+#define CGTP_TUI_IFACE_VERSION 4u
 
 typedef enum cgtp_ui_role {
 	CGTP_UI_USER = 0,
@@ -43,7 +43,9 @@ typedef enum cgtp_ui_event_type {
 	/* text: file name; context: content to save, NULL for the whole chat;
 	 * id: non-zero to overwrite an existing file */
 	CGTP_UI_EV_SAVE,
-	CGTP_UI_EV_SUSPEND  /* Ctrl+Z: save state, then call suspend() */
+	CGTP_UI_EV_SUSPEND, /* Ctrl+Z: save state, then call suspend() */
+	CGTP_UI_EV_PASTE,   /* text: a large paste to keep; answer with insert_input */
+	CGTP_UI_EV_PAUSE    /* Pause key: stop the reply, or resume a paused one */
 } cgtp_ui_event_type;
 
 typedef struct cgtp_ui_event {
@@ -67,6 +69,8 @@ typedef struct cgtp_tui_options {
 	int show_sidebar;
 	const char *clipboard; /* "auto", "osc52", "xterm", "wayland" or "x11" */
 	const cgtp_clip_iface *x11_clipboard; /* optional, borrowed */
+	int mouse;    /* terminal mouse support */
+	int web_port; /* for the web front end */
 } cgtp_tui_options;
 
 typedef struct cgtp_tui cgtp_tui;
@@ -113,6 +117,10 @@ typedef struct cgtp_tui_iface {
 	/* level 0 info, 1 warning, 2 emergency (must be acknowledged);
 	 * sound "none", "bell", "chime" or "alarm". `text` is plain text. */
 	void (*alert)(cgtp_tui *tui, int level, const char *sound, const char *text);
+	/* Highlights matches of a cgtp_match pattern; NULL clears it. */
+	void (*set_search)(cgtp_tui *tui, const char *pattern);
+	/* Inserts text at the cursor of the prompt. */
+	cgtp_err (*insert_input)(cgtp_tui *tui, const char *text);
 } cgtp_tui_iface;
 
 #ifdef __cplusplus

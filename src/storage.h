@@ -17,7 +17,11 @@
 extern "C" {
 #endif
 
-#define CGTP_STORAGE_SCHEMA_VERSION 4
+#define CGTP_STORAGE_SCHEMA_VERSION 5
+
+#define CGTP_PIN_NAME_MAX 64
+#define CGTP_PIN_TEXT_MAX (16 * 1024)
+#define CGTP_PIN_MAX 32
 
 typedef struct cgtp_storage cgtp_storage;
 
@@ -65,6 +69,44 @@ CGTP_API void cgtp_storage_free_list(cgtp_conv_summary *list, size_t count);
  */
 CGTP_API cgtp_err cgtp_storage_get_setting(cgtp_storage *storage, const char *key, char **value);
 CGTP_API cgtp_err cgtp_storage_set_setting(cgtp_storage *storage, const char *key, const char *value);
+
+typedef struct cgtp_pin {
+	char name[CGTP_PIN_NAME_MAX];
+	char *text;
+	int by_user; /* written by the user; the model may not overwrite it */
+	int project; /* conversation 0: shared by every chat of the database */
+} cgtp_pin;
+
+/*
+ * Creates or replaces the pin `name` of a conversation (0: project wide).
+ * CGTP_ERR_BUSY when the chat already holds CGTP_PIN_MAX pins.
+ */
+CGTP_API cgtp_err cgtp_storage_pin_set(cgtp_storage *storage, int64_t conv_id, const char *name,
+                                       const char *text, int by_user);
+CGTP_API cgtp_err cgtp_storage_pin_remove(cgtp_storage *storage, int64_t conv_id,
+                                          const char *name);
+/* Project pins first, then by name: a stable order keeps prompt caches. */
+CGTP_API cgtp_err cgtp_storage_pin_list(cgtp_storage *storage, int64_t conv_id, cgtp_pin **out,
+                                        size_t *count);
+CGTP_API void cgtp_storage_free_pins(cgtp_pin *pins, size_t count);
+
+/* Records what one request used; `cost` is 0 when the model has no price. */
+CGTP_API cgtp_err cgtp_storage_usage_add(cgtp_storage *storage, int64_t conv_id, time_t when,
+                                         const char *model, long input, long output,
+                                         long cache_read, long cache_write, double cost);
+typedef struct cgtp_usage_total {
+	long requests, input, output, cache_read, cache_write;
+	double cost;
+} cgtp_usage_total;
+/* conv_id < 0: every conversation; `since` 0: all time. */
+CGTP_API cgtp_err cgtp_storage_usage_total(cgtp_storage *storage, int64_t conv_id, time_t since,
+                                           cgtp_usage_total *out);
+
+/* Large pasted texts, kept until sent so a saved draft can find them. */
+CGTP_API cgtp_err cgtp_storage_paste_add(cgtp_storage *storage, const char *text, size_t len,
+                                         int64_t *id);
+CGTP_API cgtp_err cgtp_storage_paste_get(cgtp_storage *storage, int64_t id, char **text,
+                                         size_t *len);
 
 #ifdef __cplusplus
 }

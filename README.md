@@ -30,7 +30,11 @@ Licensed under the GNU Affero General Public License v3.0 or later
 - Clipboard through OSC 52, xterm, `wl-copy` or an X11 selection module
 - Optional tools: Brave Search (MCP) and sandboxed Python/Perl/shell
 - Optional providers: OpenAI-compatible servers (OpenAI, Ollama, ...)
-- Optional Athena (X11) front end with a TempleOS look
+- Optional Athena (X11) front end with a TempleOS look, and a web front end
+  in the same style on the loopback interface
+- Easy commands (`/delete @a`, `/tp 3`), live highlighted search, pins,
+  `@file` inclusion, cost and runaway limits, activity view
+- `/ide` development tools and `/fleet` parallel workers, both opt in
 - Rate limit handling with automatic, cancellable retries
 
 ## Requirements
@@ -163,8 +167,90 @@ Alerts and subtasks are rate limited per reply.
 
 ### Commands
 
-`/help`, `/new`, `/clear`, `/title TEXT`, `/delete`, `/retry`, `/continue`,
-`/summarize`, `/think on|off`, `/save FILE`, `/model [NAME]`, `/quit`.
+`/help` lists them all, `/help NAME` explains one, and a mistyped command
+suggests the right one. Selectors work like in Minecraft: `@s` this chat,
+`@a` all, `@o` others, `@e` empty chats.
+
+| Command | Effect |
+| --- | --- |
+| `/list`, `/tp N` or `/tp pattern` | numbered chats, go to one |
+| `/delete [@s\|@a\|@o\|@e\|N\|pattern]` | delete; anything but this chat needs `/confirm` |
+| `/find pattern`, `/grep pattern`, `/noh` | highlight here, search all chats, stop |
+| `/cost`, `/budget` | tokens and approximate cost, limits (`/budget extend N`) |
+| `/stats [pattern]`, `/changes`, `/diff` | what was used, files changed, uncommitted changes |
+| `/pin NAME text`, `/pin @file`, `/pin @p NAME text`, `/pins`, `/unpin NAME\|@a`, `/pin undo` | notes sent with every request |
+| `/ide on\|off`, `/set NAME VALUE`, `/fleet goal\|status\|stop` | see below |
+
+Also `/new`, `/clear`, `/title TEXT`, `/retry`, `/continue`, `/summarize`,
+`/think on|off`, `/save FILE`, `/model [NAME]`, `/quit`.
+
+### Search patterns
+
+Plain text finds itself. `*` anything on the line, `?` one character, `#` a
+number, `@` a word, `a|b` either, `^`/`$` line start and end, `\` literal.
+Lower case ignores case, no input is an error, and matches appear while you
+type (Ctrl+F, or `/` in normal mode; `F3` or `n`/`N` to move).
+
+### Including files and large pastes
+
+`@src/main.c` (or `@"with space.txt"`) puts the file's text into your
+message, so the model needs no extra step. Only text files below
+`files.roots` (default the current folder), at most 256 KiB each, never
+things that look like secrets (`.env`, keys, `.ssh`, `.git`). A large paste
+becomes `@paste:N.txt` and is sent in full. `\@` writes a plain `@`. In X11
+you can drop files on the window. Disabled by `policy.mode=restricted`.
+
+### Cost and runaway limits
+
+Set `price.<model>=INPUT:OUTPUT` to see approximate money, and `budget.*` to
+stop: per reply, chat and day, plus tool rounds and seconds per reply. The
+same tool call repeated three times is refused. Money limits need a price.
+
+### Pins
+
+Pins are included with every request (and cost tokens every time). The model
+may keep its own; it cannot overwrite yours, and may remove one only when a
+second model (`pins.duck_model`) judges it dangerous. `/pin undo` reverts
+the model's last change.
+
+### Keys and mouse
+
+Besides the tables above: `Ctrl+O` or right click opens the prompt menu
+(copy, copy and clear, clear, command), the wheel scrolls, a click selects a
+block or chat. `Pause` or `F8` stops a reply and resumes it; `F9` (in X11
+also ScrollLock) keeps the view still. Terminals send no ScrollLock and
+only the Linux console sends Pause.
+
+### /ide
+
+`/ide on` offers development tools for the current folder (which must be
+owned by you and not writable by others): read, write (you approve a
+coloured unified diff), search,
+file list and symbol outline, standard commands (meson, make, cmake, npm,
+mvn, javac, java, python), project scripts, virtual display screenshots and
+image viewing. Programs run only in the registered build root
+(`ide.container=bwrap` with `ide.root=`; `docker` with `ide.image=` is
+implemented but not yet tested), with the project at `/work`, `.git` read
+only and no network unless `ide.network=true`. A command template is
+approved once per session, a script once per version. Steps have
+prerequisites (setup, compile, test; `ide.after.NODE=` adds yours). In IDE
+mode `/set` stores `model`, `thinking_budget` and `budget.*` in
+`.cgtp-ide.db`; project limits can only tighten yours, and policy wins.
+
+### /fleet
+
+In IDE mode, `/fleet goal` asks a coordinator for tasks with exclusive write
+scopes, shows the plan and cost ceiling (`fleet.budget`), and after your
+approval runs up to `fleet.agents` (default 4, at most 8) workers. Workers
+read project files and write only inside their scope, without further
+questions; they run nothing and start no agents. The report shows each
+worker's changes as diffs. Disabled by any policy
+restriction.
+
+### Web front end
+
+`frontend=web` prints a `http://127.0.0.1:PORT/?t=TOKEN` address. It listens
+on the loopback interface only, and every request needs the token.
 
 ### Configuration
 

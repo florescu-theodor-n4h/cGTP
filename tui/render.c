@@ -1537,7 +1537,8 @@ cgtp_err cgtp_render_markdown(cgtp_rendered *r, const char *src, size_t len, int
 	return c.err;
 }
 
-cgtp_err cgtp_render_plain(cgtp_rendered *r, const char *src, size_t len, int width, cgtp_style style)
+static cgtp_err render_lines(cgtp_rendered *r, const char *src, size_t len, int width,
+                             cgtp_style style, int diff)
 {
 	struct ctx c;
 	char *clean;
@@ -1569,7 +1570,15 @@ cgtp_err cgtp_render_plain(cgtp_rendered *r, const char *src, size_t len, int wi
 		size_t elen = 0;
 		size_t col = 0;
 		size_t k;
+		cgtp_style row = style;
 
+		/* The marker decides the colour, also of wrapped rows. */
+		if (diff && n && s[0] == '+')
+			row = CGTP_ST_CB_ADDED;
+		else if (diff && n && s[0] == '-')
+			row = CGTP_ST_CB_REMOVED;
+		else if (diff && n && s[0] == '@')
+			row = CGTP_ST_META;
 		if (!expanded) {
 			c.err = CGTP_ERR_NOMEM;
 			break;
@@ -1611,7 +1620,7 @@ cgtp_err cgtp_render_plain(cgtp_rendered *r, const char *src, size_t len, int wi
 				if (b > 0 && b > fit / 4)
 					brk = b;
 			}
-			add_span(&c, style, expanded + pos, brk);
+			add_span(&c, row, expanded + pos, brk);
 			end_line(&c, CGTP_ST_TEXT);
 			pos += brk;
 		}
@@ -1620,4 +1629,14 @@ cgtp_err cgtp_render_plain(cgtp_rendered *r, const char *src, size_t len, int wi
 	free(lines);
 	free(clean);
 	return c.err;
+}
+
+cgtp_err cgtp_render_plain(cgtp_rendered *r, const char *src, size_t len, int width, cgtp_style style)
+{
+	return render_lines(r, src, len, width, style, 0);
+}
+
+cgtp_err cgtp_render_diff(cgtp_rendered *r, const char *src, size_t len, int width)
+{
+	return render_lines(r, src, len, width, CGTP_ST_TEXT, 1);
 }

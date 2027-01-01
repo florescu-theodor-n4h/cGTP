@@ -25,6 +25,34 @@ stream_lib = shared_library('cgtp_stream', 'stream.c',
 
 stream_dep = declare_dependency(link_with: stream_lib, include_directories: inc)
 
+match_lib = shared_library('cgtp_match', 'match.c',
+  include_directories: inc,
+  dependencies: [module_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+match_dep = declare_dependency(link_with: match_lib, include_directories: inc)
+
+usage_lib = shared_library('cgtp_usage', 'usage.c',
+  include_directories: inc,
+  dependencies: [module_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+usage_dep = declare_dependency(link_with: usage_lib, include_directories: inc)
+
+# Dependency graphs are written to C11; the project baseline stays C99.
+depgraph_lib = shared_library('cgtp_depgraph', 'depgraph.c',
+  include_directories: inc,
+  override_options: ['c_std=c11'],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+depgraph_dep = declare_dependency(link_with: depgraph_lib, include_directories: inc)
+
 # The platform layer: the only libraries built against POSIX.
 posix_args = ['-D_XOPEN_SOURCE=700']
 
@@ -48,9 +76,18 @@ sandbox_lib = shared_library('cgtp_sandbox', 'sandbox.c',
 
 sandbox_dep = declare_dependency(link_with: sandbox_lib, include_directories: inc)
 
+expand_lib = shared_library('cgtp_expand', 'expand.c', 'project.c', 'diff.c',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, sandbox_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+expand_dep = declare_dependency(link_with: expand_lib, include_directories: inc)
+
 api_lib = shared_library('cgtp_api', 'api.c',
   include_directories: inc,
-  dependencies: [module_dep, message_dep, stream_dep],
+  dependencies: [module_dep, message_dep, stream_dep, usage_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)
@@ -120,11 +157,11 @@ i18n_lib = shared_library('cgtp_i18n', 'i18n.c',
 
 i18n_dep = declare_dependency(link_with: i18n_lib, include_directories: inc)
 
-app_mod = shared_library('cgtp_app', 'app.c',
+app_mod = shared_library('cgtp_app', 'app.c', 'features.c', 'fleet.c',
   name_prefix: '',
   include_directories: inc,
   dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep, storage_dep,
-    tools_dep, export_dep, session_dep, i18n_dep],
+    tools_dep, export_dep, session_dep, i18n_dep, match_dep, usage_dep, expand_dep, sandbox_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

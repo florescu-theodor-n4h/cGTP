@@ -63,6 +63,9 @@ CGTP_API cgtp_err cgtp_sandbox_trusted_program(const char *path, char *resolved,
 CGTP_API cgtp_err cgtp_sandbox_trusted_dir(const char *path, char *resolved, size_t resolved_cap,
                                            char *reason, size_t reason_cap);
 
+/* The canonical absolute name of an existing directory, relative or not. */
+CGTP_API cgtp_err cgtp_sandbox_canonical_dir(const char *path, char *resolved, size_t resolved_cap);
+
 /* Non-zero when `path` resolves to a regular file directly inside `dir`
  * (itself resolved); the resolved file goes to `resolved`. */
 CGTP_API int cgtp_sandbox_file_in(const char *dir, const char *path, char *resolved,

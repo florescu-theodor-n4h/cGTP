@@ -298,6 +298,80 @@ static void test_migration_draft_and_edit(void)
 	cgtp_storage_close(st);
 }
 
+/* Schema 5: pins, usage, pastes and the text actually sent. */
+static void test_stage2(void)
+{
+	cgtp_storage *st = NULL;
+	cgtp_conversation *conv = cgtp_conversation_new("m");
+	cgtp_conversation *back = NULL;
+	cgtp_pin *pins = NULL;
+	cgtp_usage_total total;
+	char err[256];
+	char *text = NULL;
+	size_t len = 0;
+	size_t n = 0;
+	int64_t id = 0;
+	cgtp_message *m;
+	int i;
+
+	remove(DB_PATH);
+	CHECK(cgtp_storage_open(DB_PATH, &st, err, sizeof err) == CGTP_OK);
+	if (!st) {
+		cgtp_conversation_free(conv);
+		return;
+	}
+	m = msg(CGTP_ROLE_USER, "see @x", 1);
+	m->expanded = malloc(16);
+	strcpy(m->expanded, "see @x\nbody");
+	cgtp_conversation_add(conv, m);
+	CHECK(cgtp_storage_save(st, conv) == CGTP_OK);
+	CHECK(cgtp_storage_load(st, conv->id, &back) == CGTP_OK && back->messages[0]->expanded &&
+	      strcmp(back->messages[0]->expanded, "see @x\nbody") == 0);
+	cgtp_conversation_free(back);
+	/* An edit is sent as edited. */
+	CHECK(cgtp_storage_edit_message(st, conv->id, conv->messages[0]->id, "new", 3, 2) == CGTP_OK);
+	CHECK(cgtp_storage_load(st, conv->id, &back) == CGTP_OK && !back->messages[0]->expanded);
+	cgtp_conversation_free(back);
+
+	CHECK(cgtp_storage_pin_set(st, conv->id, "b", "two", 0) == CGTP_OK);
+	CHECK(cgtp_storage_pin_set(st, 0, "z", "project", 1) == CGTP_OK);
+	CHECK(cgtp_storage_pin_set(st, conv->id, "a", "one", 1) == CGTP_OK);
+	CHECK(cgtp_storage_pin_set(st, conv->id, "a", "one again", 1) == CGTP_OK);
+	CHECK(cgtp_storage_pin_list(st, conv->id, &pins, &n) == CGTP_OK && n == 3);
+	CHECK(n == 3 && pins[0].project && strcmp(pins[1].name, "a") == 0 &&
+	      strcmp(pins[1].text, "one again") == 0 && !pins[2].by_user);
+	cgtp_storage_free_pins(pins, n);
+	CHECK(cgtp_storage_pin_remove(st, conv->id, "nope") == CGTP_ERR_NOT_FOUND);
+	for (i = 0; i < CGTP_PIN_MAX; i++) {
+		char name[16];
+
+		snprintf(name, sizeof name, "p%d", i);
+		(void)cgtp_storage_pin_set(st, conv->id, name, "x", 0);
+	}
+	CHECK(cgtp_storage_pin_set(st, conv->id, "more", "x", 0) == CGTP_ERR_BUSY);
+
+	CHECK(cgtp_storage_usage_add(st, conv->id, 100, "m", 10, 20, 1, 2, 0.5) == CGTP_OK);
+	CHECK(cgtp_storage_usage_add(st, 999, 200, "m", 1, 1, 0, 0, 0.25) == CGTP_OK);
+	CHECK(cgtp_storage_usage_total(st, -1, 0, &total) == CGTP_OK && total.requests == 2 &&
+	      total.cost > 0.74 && total.input == 11);
+	CHECK(cgtp_storage_usage_total(st, -1, 150, &total) == CGTP_OK && total.requests == 1);
+	CHECK(cgtp_storage_usage_total(st, conv->id, 0, &total) == CGTP_OK && total.output == 20);
+
+	CHECK(cgtp_storage_paste_add(st, "line\nline", 9, &id) == CGTP_OK);
+	CHECK(cgtp_storage_paste_get(st, id, &text, &len) == CGTP_OK && len == 9 &&
+	      strcmp(text, "line\nline") == 0);
+	free(text);
+	CHECK(cgtp_storage_paste_get(st, id + 1, &text, &len) == CGTP_ERR_NOT_FOUND);
+
+	/* Deleting a chat keeps its usage for the daily budget. */
+	CHECK(cgtp_storage_delete(st, conv->id) == CGTP_OK);
+	CHECK(cgtp_storage_pin_list(st, conv->id, &pins, &n) == CGTP_OK && n == 1);
+	cgtp_storage_free_pins(pins, n);
+	CHECK(cgtp_storage_usage_total(st, -1, 0, &total) == CGTP_OK && total.requests == 2);
+	cgtp_conversation_free(conv);
+	cgtp_storage_close(st);
+}
+
 int main(void)
 {
 	cgtp_storage *st = NULL;
@@ -323,6 +397,7 @@ int main(void)
 	test_migration_draft_and_edit();
 	test_settings();
 	test_summary();
+	test_stage2();
 	remove(DB_PATH);
 
 	if (failures) {

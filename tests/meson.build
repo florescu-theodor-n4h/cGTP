@@ -9,7 +9,7 @@ test('render', test_render)
 test_core = executable('test_core', 'test_core.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, stream_dep, api_dep, config_dep, conversation_dep,
-    i18n_dep])
+    i18n_dep, match_dep, usage_dep, expand_dep])
 
 provider_dir = fs.parent(anthropic_mod.full_path())
 
@@ -50,11 +50,27 @@ test('modules', find_program('sh'),
   env: {'CGTP_MODULE_PATH': fs.parent(pictures_mod.full_path())},
   depends: [pictures_mod, gpio_mod, console_mod, git_mod])
 
+test_depgraph = executable('test_depgraph', 'test_depgraph.c',
+  include_directories: inc,
+  override_options: ['c_std=c11'],
+  dependencies: [depgraph_dep])
+
+test('depgraph', test_depgraph)
+
+test_ide = executable('test_ide', 'test_ide.c',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep])
+
+test('ide', find_program('sh'),
+  args: [files('test_ide.sh'), test_ide],
+  env: {'CGTP_MODULE_PATH': fs.parent(ide_mod.full_path())},
+  depends: [ide_mod, index_mod], timeout: 60)
+
 test_tools = executable('test_tools', 'test_tools.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, api_dep, sandbox_dep, tools_dep, session_dep])
 
-test('tools', test_tools, args: [files('fake_mcp.py')])
+test('tools', test_tools, args: [files('fake_mcp.py'), files('fake_npx.sh')])
 
 test_sandbox = executable('test_sandbox', 'test_sandbox.c',
   include_directories: inc,
@@ -77,6 +93,17 @@ endif
 if sh.found()
   test('sandbox', sh, args: [files('test_sandbox.sh'), test_sandbox], timeout: 90)
 endif
+python3 = find_program('python3', required: false)
+if python3.found() and bittyhttp_dep.found()
+  test('web', python3,
+    args: [files('test_web.py'), cgtp_exe, files('../tools/mock-anthropic.py')],
+    depends: [cgtp_exe, app_mod, web_mod, anthropic_mod], timeout: 60)
+  test('fleet', python3,
+    args: [files('test_fleet.py'), cgtp_exe],
+    env: {'PYTHONDONTWRITEBYTECODE': '1'},
+    depends: [cgtp_exe, app_mod, web_mod, anthropic_mod, ide_mod, index_mod], timeout: 60)
+endif
+
 if sh.found() and readelf.found()
   test('dynamic-linking', sh,
     args: [files('../tools/check-dynamic.sh'), meson.project_build_root()],

@@ -36,6 +36,7 @@ typedef struct cgtp_tools_options {
 	const char *shell;
 	int timeout_seconds;
 	int keep_empty; /* create the set even with no built-in tool, for modules */
+	int lazy_mcp;   /* start the server only when the model first calls it */
 } cgtp_tools_options;
 
 /* Copies what it needs. `*out` is NULL when no tool is enabled. */

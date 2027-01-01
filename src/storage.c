@@ -107,6 +107,27 @@ static cgtp_err migrate(cgtp_storage *st)
 	if (err == CGTP_OK && version < 4)
 		err = exec(st, "ALTER TABLE conversations ADD COLUMN summary TEXT NOT NULL DEFAULT '';"
 		               "ALTER TABLE conversations ADD COLUMN summary_last_id INTEGER NOT NULL DEFAULT 0");
+	if (err == CGTP_OK && version < 5)
+		err = exec(st,
+		           "ALTER TABLE messages ADD COLUMN expanded TEXT;"
+		           "CREATE TABLE IF NOT EXISTS pins ("
+		           " conversation_id INTEGER NOT NULL,"
+		           " name TEXT NOT NULL,"
+		           " body TEXT NOT NULL,"
+		           " by_user INTEGER NOT NULL,"
+		           " PRIMARY KEY (conversation_id, name));"
+		           "CREATE TABLE IF NOT EXISTS usage ("
+		           " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+		           " conversation_id INTEGER NOT NULL,"
+		           " created_at INTEGER NOT NULL,"
+		           " model TEXT NOT NULL,"
+		           " input INTEGER NOT NULL, output INTEGER NOT NULL,"
+		           " cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,"
+		           " cost REAL NOT NULL);"
+		           "CREATE INDEX IF NOT EXISTS idx_usage_time ON usage(created_at);"
+		           "CREATE TABLE IF NOT EXISTS pastes ("
+		           " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+		           " body BLOB NOT NULL)");
 	if (err == CGTP_OK) {
 		char pragma[64];
 
@@ -279,8 +300,8 @@ cgtp_err cgtp_storage_save(cgtp_storage *st, cgtp_conversation *conv)
 		stmt = NULL;
 	}
 
-	err = prepare(st, "INSERT INTO messages (conversation_id, seq, role, content, created_at) VALUES (?,?,?,?,?)",
-	              &stmt);
+	err = prepare(st, "INSERT INTO messages (conversation_id, seq, role, content, created_at, expanded)"
+	                  " VALUES (?,?,?,?,?,?)", &stmt);
 	if (err != CGTP_OK)
 		goto rollback;
 	for (i = 0; i < conv->count; i++) {
@@ -295,6 +316,8 @@ cgtp_err cgtp_storage_save(cgtp_storage *st, cgtp_conversation *conv)
 		sqlite3_bind_text(stmt, 3, (int)m->role == CGTP_ROLE_USER ? "user" : "assistant", -1, SQLITE_STATIC);
 		sqlite3_bind_text(stmt, 4, m->text, (int)m->len, SQLITE_STATIC);
 		sqlite3_bind_int64(stmt, 5, (sqlite3_int64)m->timestamp);
+		if (m->expanded)
+			sqlite3_bind_text(stmt, 6, m->expanded, -1, SQLITE_STATIC);
 		err = step_done(st, stmt, "inserting message");
 		if (err != CGTP_OK)
 			goto rollback;
@@ -399,7 +422,8 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 	sqlite3_finalize(stmt);
 	stmt = NULL;
 
-	err = prepare(st, "SELECT id, role, content, created_at FROM messages WHERE conversation_id=? ORDER BY seq", &stmt);
+	err = prepare(st, "SELECT id, role, content, created_at, expanded FROM messages"
+	                  " WHERE conversation_id=? ORDER BY seq", &stmt);
 	if (err != CGTP_OK)
 		goto out;
 	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
@@ -421,6 +445,17 @@ cgtp_err cgtp_storage_load(cgtp_storage *st, int64_t id, cgtp_conversation **out
 			goto out;
 		}
 		msg->id = sqlite3_column_int64(stmt, 0);
+		if (sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
+			const char *sent = (const char *)sqlite3_column_text(stmt, 4);
+
+			msg->expanded = malloc(strlen(sent ? sent : "") + 1);
+			if (!msg->expanded) {
+				cgtp_message_free(msg);
+				err = CGTP_ERR_NOMEM;
+				goto out;
+			}
+			strcpy(msg->expanded, sent ? sent : "");
+		}
 		if (cgtp_conversation_add(conv, msg) != CGTP_OK) {
 			cgtp_message_free(msg);
 			err = CGTP_ERR_NOMEM;
@@ -459,7 +494,8 @@ cgtp_err cgtp_storage_edit_message(cgtp_storage *st, int64_t conv_id, int64_t ms
 	err = tx_begin(st);
 	if (err != CGTP_OK)
 		return err;
-	err = prepare(st, text ? "UPDATE messages SET content=? WHERE id=? AND conversation_id=?" :
+	err = prepare(st, text ? "UPDATE messages SET content=?, expanded=NULL"
+	                         " WHERE id=? AND conversation_id=?" :
 	                         "DELETE FROM messages WHERE id=? AND conversation_id=?", &stmt);
 	if (err == CGTP_OK) {
 		if (text)
@@ -541,6 +577,15 @@ cgtp_err cgtp_storage_delete(cgtp_storage *st, int64_t id)
 		err = step_done(st, stmt, "deleting conversation settings");
 	}
 	sqlite3_finalize(stmt);
+	stmt = NULL;
+	/* Usage stays: it still counts against the daily budget. */
+	if (err == CGTP_OK)
+		err = prepare(st, "DELETE FROM pins WHERE conversation_id=? AND conversation_id<>0", &stmt);
+	if (err == CGTP_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+		err = step_done(st, stmt, "deleting pins");
+	}
+	sqlite3_finalize(stmt);
 	if (err != CGTP_OK) {
 		tx_rollback(st);
 		return err;
@@ -589,6 +634,230 @@ cgtp_err cgtp_storage_set_setting(cgtp_storage *st, const char *key, const char 
 	sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
 	sqlite3_bind_text(stmt, 2, value, -1, SQLITE_STATIC);
 	err = step_done(st, stmt, "saving a setting");
+	sqlite3_finalize(stmt);
+	return err;
+}
+
+cgtp_err cgtp_storage_pin_set(cgtp_storage *st, int64_t conv_id, const char *name,
+                              const char *text, int by_user)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+
+	if (!st || !name || !*name || strlen(name) >= CGTP_PIN_NAME_MAX || !text || !*text ||
+	    strlen(text) > CGTP_PIN_TEXT_MAX)
+		return CGTP_ERR_INVALID;
+	err = tx_begin(st);
+	if (err != CGTP_OK)
+		return err;
+	err = prepare(st, "SELECT COUNT(*) FROM pins WHERE conversation_id=? AND name<>?", &stmt);
+	if (err == CGTP_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)conv_id);
+		sqlite3_bind_text(stmt, 2, name, -1, SQLITE_STATIC);
+		if (sqlite3_step(stmt) != SQLITE_ROW)
+			err = db_error(st, "counting pins");
+		else if (sqlite3_column_int(stmt, 0) >= CGTP_PIN_MAX)
+			err = CGTP_ERR_BUSY;
+	}
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (err == CGTP_OK)
+		err = prepare(st, "INSERT OR REPLACE INTO pins (conversation_id, name, body, by_user)"
+		                  " VALUES (?,?,?,?)", &stmt);
+	if (err == CGTP_OK) {
+		sqlite3_bind_int64(stmt, 1, (sqlite3_int64)conv_id);
+		sqlite3_bind_text(stmt, 2, name, -1, SQLITE_STATIC);
+		sqlite3_bind_text(stmt, 3, text, -1, SQLITE_STATIC);
+		sqlite3_bind_int(stmt, 4, by_user != 0);
+		err = step_done(st, stmt, "saving a pin");
+	}
+	sqlite3_finalize(stmt);
+	if (err != CGTP_OK) {
+		tx_rollback(st);
+		return err;
+	}
+	return tx_commit(st);
+}
+
+cgtp_err cgtp_storage_pin_remove(cgtp_storage *st, int64_t conv_id, const char *name)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+
+	if (!st || !name)
+		return CGTP_ERR_INVALID;
+	err = prepare(st, "DELETE FROM pins WHERE conversation_id=? AND name=?", &stmt);
+	if (err != CGTP_OK)
+		return err;
+	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)conv_id);
+	sqlite3_bind_text(stmt, 2, name, -1, SQLITE_STATIC);
+	err = step_done(st, stmt, "removing a pin");
+	if (err == CGTP_OK && sqlite3_changes(st->db) == 0)
+		err = CGTP_ERR_NOT_FOUND;
+	sqlite3_finalize(stmt);
+	return err;
+}
+
+cgtp_err cgtp_storage_pin_list(cgtp_storage *st, int64_t conv_id, cgtp_pin **out, size_t *count)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_pin *list;
+	size_t n = 0;
+	cgtp_err err;
+
+	if (!st || !out || !count)
+		return CGTP_ERR_INVALID;
+	*out = NULL;
+	*count = 0;
+	/* The chat's pins and the project's, each capped by pin_set. */
+	list = calloc(2 * CGTP_PIN_MAX, sizeof *list);
+	if (!list)
+		return CGTP_ERR_NOMEM;
+	err = prepare(st, "SELECT conversation_id, name, body, by_user FROM pins"
+	                  " WHERE conversation_id IN (0, ?) ORDER BY conversation_id<>0, name", &stmt);
+	if (err != CGTP_OK) {
+		free(list);
+		return err;
+	}
+	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)conv_id);
+	while (n < 2 * CGTP_PIN_MAX && sqlite3_step(stmt) == SQLITE_ROW) {
+		const char *name = (const char *)sqlite3_column_text(stmt, 1);
+		const char *body = (const char *)sqlite3_column_text(stmt, 2);
+
+		list[n].project = sqlite3_column_int64(stmt, 0) == 0;
+		snprintf(list[n].name, sizeof list[n].name, "%s", name ? name : "");
+		list[n].text = malloc(strlen(body ? body : "") + 1);
+		if (!list[n].text) {
+			err = CGTP_ERR_NOMEM;
+			break;
+		}
+		strcpy(list[n].text, body ? body : "");
+		list[n].by_user = sqlite3_column_int(stmt, 3);
+		n++;
+	}
+	sqlite3_finalize(stmt);
+	if (err != CGTP_OK) {
+		cgtp_storage_free_pins(list, n);
+		return err;
+	}
+	*out = list;
+	*count = n;
+	return CGTP_OK;
+}
+
+void cgtp_storage_free_pins(cgtp_pin *pins, size_t count)
+{
+	size_t i;
+
+	for (i = 0; pins && i < count; i++)
+		free(pins[i].text);
+	free(pins);
+}
+
+cgtp_err cgtp_storage_usage_add(cgtp_storage *st, int64_t conv_id, time_t when, const char *model,
+                                long input, long output, long cache_read, long cache_write,
+                                double cost)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+
+	if (!st || !model)
+		return CGTP_ERR_INVALID;
+	err = prepare(st, "INSERT INTO usage (conversation_id, created_at, model, input, output,"
+	                  " cache_read, cache_write, cost) VALUES (?,?,?,?,?,?,?,?)", &stmt);
+	if (err != CGTP_OK)
+		return err;
+	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)conv_id);
+	sqlite3_bind_int64(stmt, 2, (sqlite3_int64)when);
+	sqlite3_bind_text(stmt, 3, model, -1, SQLITE_STATIC);
+	sqlite3_bind_int64(stmt, 4, input);
+	sqlite3_bind_int64(stmt, 5, output);
+	sqlite3_bind_int64(stmt, 6, cache_read);
+	sqlite3_bind_int64(stmt, 7, cache_write);
+	sqlite3_bind_double(stmt, 8, cost);
+	err = step_done(st, stmt, "recording usage");
+	sqlite3_finalize(stmt);
+	return err;
+}
+
+cgtp_err cgtp_storage_usage_total(cgtp_storage *st, int64_t conv_id, time_t since,
+                                  cgtp_usage_total *out)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+
+	if (!st || !out)
+		return CGTP_ERR_INVALID;
+	memset(out, 0, sizeof *out);
+	err = prepare(st, "SELECT COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0),"
+	                  " COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),"
+	                  " COALESCE(SUM(cost),0) FROM usage"
+	                  " WHERE (?1 < 0 OR conversation_id = ?1) AND created_at >= ?2", &stmt);
+	if (err != CGTP_OK)
+		return err;
+	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)conv_id);
+	sqlite3_bind_int64(stmt, 2, (sqlite3_int64)since);
+	if (sqlite3_step(stmt) == SQLITE_ROW) {
+		out->requests = (long)sqlite3_column_int64(stmt, 0);
+		out->input = (long)sqlite3_column_int64(stmt, 1);
+		out->output = (long)sqlite3_column_int64(stmt, 2);
+		out->cache_read = (long)sqlite3_column_int64(stmt, 3);
+		out->cache_write = (long)sqlite3_column_int64(stmt, 4);
+		out->cost = sqlite3_column_double(stmt, 5);
+	} else {
+		err = db_error(st, "reading usage");
+	}
+	sqlite3_finalize(stmt);
+	return err;
+}
+
+cgtp_err cgtp_storage_paste_add(cgtp_storage *st, const char *text, size_t len, int64_t *id)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+
+	if (!st || !text || !id || len > 0x7FFFFFFF)
+		return CGTP_ERR_INVALID;
+	err = prepare(st, "INSERT INTO pastes (body) VALUES (?)", &stmt);
+	if (err != CGTP_OK)
+		return err;
+	sqlite3_bind_blob(stmt, 1, text, (int)len, SQLITE_STATIC);
+	err = step_done(st, stmt, "saving a paste");
+	if (err == CGTP_OK)
+		*id = sqlite3_last_insert_rowid(st->db);
+	sqlite3_finalize(stmt);
+	return err;
+}
+
+cgtp_err cgtp_storage_paste_get(cgtp_storage *st, int64_t id, char **text, size_t *len)
+{
+	sqlite3_stmt *stmt = NULL;
+	cgtp_err err;
+
+	if (!st || !text || !len)
+		return CGTP_ERR_INVALID;
+	*text = NULL;
+	*len = 0;
+	err = prepare(st, "SELECT body FROM pastes WHERE id=?", &stmt);
+	if (err != CGTP_OK)
+		return err;
+	sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id);
+	if (sqlite3_step(stmt) == SQLITE_ROW) {
+		const void *body = sqlite3_column_blob(stmt, 0);
+		size_t n = (size_t)sqlite3_column_bytes(stmt, 0);
+
+		*text = malloc(n + 1);
+		if (*text) {
+			if (n)
+				memcpy(*text, body, n);
+			(*text)[n] = '\0';
+			*len = n;
+		} else {
+			err = CGTP_ERR_NOMEM;
+		}
+	} else {
+		err = CGTP_ERR_NOT_FOUND;
+	}
 	sqlite3_finalize(stmt);
 	return err;
 }

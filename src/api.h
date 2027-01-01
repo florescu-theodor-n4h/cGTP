@@ -14,6 +14,7 @@
 
 #include "provider.h"
 #include "toolhost.h"
+#include "usage.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,7 @@ typedef enum cgtp_api_event_type {
 	CGTP_API_EV_NOTICE,     /* text: progress message (e.g. retrying) */
 	CGTP_API_EV_THINKING,   /* text: extended thinking chunk */
 	CGTP_API_EV_APPROVAL,   /* text: what the user must allow or deny */
+	CGTP_API_EV_TOOL,       /* text: "name\tinput JSON" of a tool call */
 	CGTP_API_EV_DONE,       /* result: finished successfully */
 	CGTP_API_EV_ERROR       /* result: failed or cancelled (terminal) */
 } cgtp_api_event_type;
@@ -57,6 +59,19 @@ CGTP_API cgtp_err cgtp_api_submit(cgtp_api *api, const cgtp_chat_message *messag
  * only while no request is running.
  */
 CGTP_API void cgtp_api_set_tools(cgtp_api *api, const cgtp_tool_host *host);
+
+#define CGTP_API_DEFAULT_TOOL_ROUNDS 12
+
+/* Checked between the requests of one reply. */
+typedef struct cgtp_api_limits {
+	int tool_rounds;
+	int seconds;      /* 0: no time limit */
+	double money;     /* 0: no spending limit */
+	cgtp_price price; /* used with `money` */
+} cgtp_api_limits;
+
+/* Applies to requests submitted afterwards. */
+CGTP_API void cgtp_api_set_limits(cgtp_api *api, const cgtp_api_limits *limits);
 
 /* Answers a pending CGTP_API_EV_APPROVAL. */
 CGTP_API void cgtp_api_answer(cgtp_api *api, int allow);

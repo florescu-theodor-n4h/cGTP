@@ -3,7 +3,8 @@ tui_mod = shared_library('cgtp_tui',
   'viewer.c',
   name_prefix: '',
   include_directories: inc,
-  dependencies: [module_dep, message_dep, process_dep, i18n_dep, ncurses_dep, prettyprint_dep],
+  dependencies: [module_dep, message_dep, process_dep, i18n_dep, match_dep, ncurses_dep,
+    prettyprint_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)
@@ -18,7 +19,20 @@ if xaw_dep.found() and xt_dep.found() and x11_dep.found()
   shared_library('cgtp_tui_x11', 'x11.c', 'x11_pictures.c',
     name_prefix: '',
     include_directories: inc,
-    dependencies: [module_dep, message_dep, xaw_dep, xt_dep, x11_dep],
+    dependencies: [module_dep, message_dep, match_dep, xaw_dep, xt_dep, x11_dep],
+    install: true,
+    install_dir: install_libdir,
+    install_rpath: origin_rpath)
+endif
+
+# Optional web front end (frontend=web), loopback only.
+bittyhttp_dep = dependency('bittyhttp', fallback: ['bittyhttp', 'bittyhttp_dep'],
+  required: get_option('web'), static: false)
+if bittyhttp_dep.found()
+  web_mod = shared_module('cgtp_tui_web', 'web.c',
+    name_prefix: '',
+    include_directories: inc,
+    dependencies: [module_dep, message_dep, bittyhttp_dep],
     install: true,
     install_dir: install_libdir,
     install_rpath: origin_rpath)

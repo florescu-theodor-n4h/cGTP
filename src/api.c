@@ -7,16 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
+#include <time.h>
 
 #include "stream.h"
 
-#define MAX_TOOL_TURNS 12
+#define MAX_REPEATED_CALLS 3
 
 struct job {
 	cgtp_chat_message *messages;
 	size_t count;
 	char *system_prompt;
 	unsigned generation;
+	cgtp_api_limits limits;
 };
 
 struct cgtp_api {
@@ -34,6 +36,7 @@ struct cgtp_api {
 	cgtp_queue *events;
 	const cgtp_tool_host *tools;
 	int answer; /* -1 while an approval is pending */
+	cgtp_api_limits limits;
 };
 
 struct cb_ctx {
@@ -41,6 +44,9 @@ struct cb_ctx {
 	unsigned generation;
 	cgtp_err failure;
 	char *turn; /* assistant content that asked for tools */
+	/* The last tool call, to stop a model that repeats itself. */
+	char *last_call;
+	int repeats;
 };
 
 static void job_free(struct job *job)
@@ -191,6 +197,66 @@ static cgtp_err ask_user(struct cb_ctx *ctx, const char *preview, int *allow)
 	return err;
 }
 
+/* A call repeated unchanged is a loop, not progress. */
+static int repeated(struct cb_ctx *ctx, const char *call)
+{
+	if (ctx->last_call && strcmp(ctx->last_call, call) == 0)
+		return ++ctx->repeats >= MAX_REPEATED_CALLS;
+	free(ctx->last_call);
+	ctx->last_call = copy_bytes(call, strlen(call));
+	ctx->repeats = 1;
+	return 0;
+}
+
+/* A host may answer with a picture; anything else is sent as text. */
+static cgtp_err append_result(cgtp_buf *results, const cgtp_buf *output)
+{
+	size_t prefix = sizeof CGTP_TOOL_IMAGE_PREFIX - 1;
+	const char *type;
+	const char *data = NULL;
+	cgtp_err err;
+
+	if (output->len > prefix && strncmp(output->data, CGTP_TOOL_IMAGE_PREFIX, prefix) == 0)
+		data = strchr(output->data + prefix, '\n');
+	if (!data)
+		return cgtp_json_write_string(results, output->data, output->len);
+	type = output->data + prefix;
+	err = cgtp_buf_append_str(results, "[{\"type\":\"image\",\"source\":{\"type\":\"base64\","
+	                                   "\"media_type\":");
+	if (err == CGTP_OK)
+		err = cgtp_json_write_string(results, type, (size_t)(data - type));
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(results, ",\"data\":");
+	if (err == CGTP_OK)
+		err = cgtp_json_write_string(results, data + 1, strlen(data + 1));
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(results, "}}]");
+	return err;
+}
+
+static cgtp_err report_call(struct cb_ctx *ctx, const char *name, const cgtp_buf *input,
+                            cgtp_buf *output, int *allow)
+{
+	cgtp_buf call;
+	cgtp_err err;
+
+	cgtp_buf_init(&call);
+	err = cgtp_buf_append_str(&call, name);
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(&call, "\t");
+	if (err == CGTP_OK)
+		err = cgtp_buf_append(&call, input->data, input->len);
+	if (err == CGTP_OK)
+		err = post_event(ctx->api, CGTP_API_EV_TOOL, ctx->generation, call.data, call.len, NULL);
+	if (err == CGTP_OK && repeated(ctx, call.data)) {
+		*allow = 0;
+		err = cgtp_buf_append_str(output, "Refused: the same call was repeated; try something "
+		                                  "else or finish your answer");
+	}
+	cgtp_buf_free(&call);
+	return err;
+}
+
 static cgtp_err run_tool(struct cb_ctx *ctx, const cgtp_json *use, cgtp_buf *results)
 {
 	const cgtp_tool_host *host = ctx->api->tools;
@@ -210,6 +276,10 @@ static cgtp_err run_tool(struct cb_ctx *ctx, const cgtp_json *use, cgtp_buf *res
 	cgtp_buf_init(&output);
 	err = cgtp_json_write(&input, cgtp_json_get(use, "input"));
 	if (err == CGTP_OK) {
+		err = report_call(ctx, name, &input, &output, &allow);
+		is_error = !allow;
+	}
+	if (err == CGTP_OK && allow) {
 		err = host->preview(host->self, name, input.data, &preview);
 		if (err == CGTP_ERR_PARSE) {
 			is_error = 1;
@@ -246,7 +316,7 @@ static cgtp_err run_tool(struct cb_ctx *ctx, const cgtp_json *use, cgtp_buf *res
 	if (err == CGTP_OK)
 		err = cgtp_buf_append_str(results, ",\"content\":");
 	if (err == CGTP_OK)
-		err = cgtp_json_write_string(results, output.data, output.len);
+		err = append_result(results, &output);
 	if (err == CGTP_OK)
 		err = cgtp_buf_append_str(results, is_error ? ",\"is_error\":true}" : "}");
 	free(preview);
@@ -293,15 +363,35 @@ static cgtp_err run_tools(struct cb_ctx *ctx, struct job *job)
 	return err;
 }
 
+/* The reason to stop before another request, or NULL. */
+static const char *limit_reached(const struct job *job, const cgtp_provider_result *total,
+                                 int turn, time_t start)
+{
+	cgtp_tokens used;
+
+	if (turn >= job->limits.tool_rounds)
+		return "Stopped: too many tool calls in one reply";
+	if (job->limits.seconds > 0 && difftime(time(NULL), start) >= job->limits.seconds)
+		return "Stopped: the time limit for one reply was reached";
+	used.input = total->input_tokens;
+	used.output = total->output_tokens;
+	used.cache_read = total->cache_read_tokens;
+	used.cache_write = total->cache_write_tokens;
+	if (job->limits.money > 0 &&
+	    cgtp_price_cost(&job->limits.price, &used) >= job->limits.money)
+		return "Stopped: the spending limit was reached (see /cost)";
+	return NULL;
+}
+
 static void run_job(cgtp_api *api, struct job *job)
 {
 	cgtp_chat_request request;
 	cgtp_provider_result result;
+	cgtp_provider_result total;
 	cgtp_provider_callbacks callbacks;
 	struct cb_ctx ctx;
 	cgtp_err err;
-	long input_tokens = 0;
-	long output_tokens = 0;
+	time_t start = time(NULL);
 	int turn;
 
 	request.messages = job->messages;
@@ -313,6 +403,8 @@ static void run_job(cgtp_api *api, struct job *job)
 	ctx.generation = job->generation;
 	ctx.failure = CGTP_OK;
 	ctx.turn = NULL;
+	ctx.last_call = NULL;
+	ctx.repeats = 0;
 	callbacks.userdata = &ctx;
 	callbacks.on_text = on_text;
 	callbacks.on_notice = on_notice;
@@ -320,24 +412,35 @@ static void run_job(cgtp_api *api, struct job *job)
 	callbacks.on_tool_turn = on_tool_turn;
 	callbacks.on_thinking = on_thinking;
 	memset(&result, 0, sizeof result);
+	memset(&total, 0, sizeof total);
 
 	if (api->tools && api->iface->supports_tools)
 		request.tools = api->tools->prepare(api->tools->self, on_is_cancelled, &ctx, on_notice, &ctx,
 		                                    &request.tool_count);
 
 	for (turn = 0;; turn++) {
+		const char *stop;
+
+		/* Usage is per request; a failed one may report nothing. */
+		result.input_tokens = 0;
+		result.output_tokens = 0;
+		result.cache_read_tokens = 0;
+		result.cache_write_tokens = 0;
 		err = api->iface->send(api->provider, &request, &callbacks, &result);
 		if (err == CGTP_OK && ctx.failure != CGTP_OK) {
 			err = ctx.failure;
 			snprintf(result.message, sizeof result.message, "Could not deliver the response: %s",
 			         cgtp_strerror(err));
 		}
-		input_tokens += result.input_tokens;
-		output_tokens += result.output_tokens;
+		total.input_tokens += result.input_tokens;
+		total.output_tokens += result.output_tokens;
+		total.cache_read_tokens += result.cache_read_tokens;
+		total.cache_write_tokens += result.cache_write_tokens;
 		if (err != CGTP_OK || !ctx.turn)
 			break;
-		if (turn >= MAX_TOOL_TURNS) {
-			on_notice(&ctx, "Stopped: too many tool calls in one reply");
+		stop = limit_reached(job, &total, turn, start);
+		if (stop) {
+			on_notice(&ctx, stop);
 			break;
 		}
 		err = run_tools(&ctx, job);
@@ -351,8 +454,11 @@ static void run_job(cgtp_api *api, struct job *job)
 		on_text(&ctx, "\n\n", 2);
 	}
 	free(ctx.turn);
-	result.input_tokens = input_tokens;
-	result.output_tokens = output_tokens;
+	free(ctx.last_call);
+	result.input_tokens = total.input_tokens;
+	result.output_tokens = total.output_tokens;
+	result.cache_read_tokens = total.cache_read_tokens;
+	result.cache_write_tokens = total.cache_write_tokens;
 	result.code = err;
 
 	mtx_lock(&api->lock);
@@ -400,6 +506,7 @@ cgtp_err cgtp_api_new(const cgtp_provider_iface *iface, cgtp_provider *provider,
 		return CGTP_ERR_NOMEM;
 	api->iface = iface;
 	api->provider = provider;
+	api->limits.tool_rounds = CGTP_API_DEFAULT_TOOL_ROUNDS;
 	err = cgtp_queue_new(&api->events);
 	if (err != CGTP_OK) {
 		free(api);
@@ -498,6 +605,7 @@ cgtp_err cgtp_api_submit(cgtp_api *api, const cgtp_chat_message *messages, size_
 	api->busy = 1;
 	api->cancelled = 0;
 	job->generation = ++api->generation;
+	job->limits = api->limits;
 	if (generation)
 		*generation = job->generation;
 	api->job = job;
@@ -510,6 +618,15 @@ void cgtp_api_set_tools(cgtp_api *api, const cgtp_tool_host *host)
 {
 	mtx_lock(&api->lock);
 	api->tools = host;
+	mtx_unlock(&api->lock);
+}
+
+void cgtp_api_set_limits(cgtp_api *api, const cgtp_api_limits *limits)
+{
+	mtx_lock(&api->lock);
+	api->limits = *limits;
+	if (api->limits.tool_rounds <= 0)
+		api->limits.tool_rounds = CGTP_API_DEFAULT_TOOL_ROUNDS;
 	mtx_unlock(&api->lock);
 }
 

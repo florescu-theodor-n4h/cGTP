@@ -149,6 +149,18 @@ cgtp_err cgtp_sandbox_trusted_dir(const char *path, char *resolved, size_t resol
 	return CGTP_OK;
 }
 
+cgtp_err cgtp_sandbox_canonical_dir(const char *path, char *resolved, size_t resolved_cap)
+{
+	char real[PATH_MAX];
+	struct stat st;
+
+	if (!path || !realpath(path, real) || stat(real, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    strlen(real) >= resolved_cap)
+		return CGTP_ERR_INVALID;
+	strcpy(resolved, real);
+	return CGTP_OK;
+}
+
 int cgtp_sandbox_file_in(const char *dir, const char *path, char *resolved, size_t resolved_cap)
 {
 	char real[PATH_MAX];

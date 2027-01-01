@@ -28,6 +28,24 @@ git_mod = shared_module('cgtp_tools_git', 'git/git.c',
   install_dir: install_libdir,
   install_rpath: origin_rpath)
 
+# Development tools of /ide mode: project files and containerised builds.
+ide_mod = shared_module('cgtp_tools_ide', 'ide/ide.c',
+  name_prefix: '',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, process_dep, sandbox_dep, expand_dep, depgraph_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+# File list, search and symbol index of the project.
+index_mod = shared_module('cgtp_tools_index', 'index/index.c',
+  name_prefix: '',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, process_dep, sandbox_dep, expand_dep, match_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
 # Learning algorithms in plain ISO C, and the tool module around them.
 mlcore_lib = shared_library('cgtp_mlcore', 'ml/learn.c',
   include_directories: inc,

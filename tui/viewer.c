@@ -89,7 +89,10 @@ void cgtp_viewer_layout(cgtp_viewer *v, int width, int height)
 	long max;
 
 	if (v->width != width && v->shown &&
-	    cgtp_render_plain(&v->r, v->shown, strlen(v->shown), width, CGTP_ST_TEXT) == CGTP_OK)
+	    (strstr(v->shown, "\n@@ -") ?
+	             cgtp_render_diff(&v->r, v->shown, strlen(v->shown), width) :
+	             cgtp_render_plain(&v->r, v->shown, strlen(v->shown), width, CGTP_ST_TEXT)) ==
+	            CGTP_OK)
 		v->width = width;
 	max = (long)v->r.nlines > height ? (long)v->r.nlines - height : 0;
 	if (v->scroll > max)

@@ -21,6 +21,7 @@
 #include "viewer.h"
 #include "process.h"
 #include "i18n.h"
+#include "match.h"
 
 #define MAX_INPUT_ROWS 6
 #define SIDEBAR_WIDTH 30
@@ -30,8 +31,25 @@
 #define FLASH_MS 3000
 #define APPROVAL_GUARD_MS 500
 #define GAP_REDRAW_MS 3000
+#define LARGE_PASTE_BYTES 2000
+#define LARGE_PASTE_LINES 40
+#define MAX_PASTE (256 * 1024)
+#define WHEEL_ROWS 3
+#define LINE_CAP 4096
 
-enum ui_mode { MODE_INSERT, MODE_NORMAL, MODE_PANEL, MODE_CMDLINE, MODE_VIEWER, MODE_APPROVAL };
+/* Sequences curses does not know, given codes of our own. */
+#define KEY_PASTE_BEGIN (KEY_MAX + 1)
+#define KEY_PASTE_END (KEY_MAX + 2)
+#define KEY_PAUSE_PRESSED (KEY_MAX + 3)
+
+enum ui_mode { MODE_INSERT, MODE_NORMAL, MODE_PANEL, MODE_CMDLINE, MODE_VIEWER, MODE_APPROVAL,
+               MODE_MENU };
+
+static const char *const menu_items[] = {
+	"Copy prompt", "Copy and clear", "Clear", "Run a command (:)", "Help"
+};
+
+#define MENU_COUNT ((int)(sizeof menu_items / sizeof menu_items[0]))
 
 struct view_block {
 	cgtp_block src;
@@ -128,6 +146,14 @@ struct cgtp_tui {
 
 	attr_t attrs[CGTP_ST_COUNT];
 	short pairs[CGTP_ST_COUNT];
+
+	cgtp_match *hl;   /* highlighted pattern */
+	cgtp_match *live; /* pattern being typed, highlighted instead of hl */
+	int locked;       /* scroll lock: new output does not move the view */
+	int mouse;
+	int menu_sel;
+	int pasting;
+	cgtp_buf paste;
 };
 
 #define D (-1)
@@ -333,6 +359,41 @@ static void put_fill(cgtp_tui *tui, int y, int x, int xmax, cgtp_style st)
 	}
 }
 
+/* Marks every match in a drawn row. */
+static void highlight_row(cgtp_tui *tui, int y, int x, int xmax, const cgtp_rendered *r,
+                          const cgtp_rline *line)
+{
+	const cgtp_match *m = tui->live ? tui->live : tui->hl;
+	char text[LINE_CAP];
+	size_t n = 0;
+	size_t pos = 0;
+	size_t start;
+	size_t end;
+	uint32_t i;
+
+	if (!m || y < 0 || y >= tui->rows)
+		return;
+	for (i = 0; i < line->count; i++) {
+		const cgtp_span *sp = &r->spans[line->first + i];
+
+		if (n + sp->len >= sizeof text)
+			break;
+		memcpy(text + n, r->text + sp->off, sp->len);
+		n += sp->len;
+	}
+	while (cgtp_match_find(m, text, n, pos, &start, &end)) {
+		int col = x + (int)cgtp_text_width(text, start);
+		int width = (int)cgtp_text_width(text + start, end - start);
+
+		if (col >= xmax)
+			break;
+		if (col + width > xmax)
+			width = xmax - col;
+		mvchgat(y, col, width, A_BOLD | A_REVERSE, tui->pairs[CGTP_ST_STATUS_BUSY], NULL);
+		pos = end;
+	}
+}
+
 static void draw_rline(cgtp_tui *tui, int y, int x, int xmax, const cgtp_rendered *r, size_t idx)
 {
 	const cgtp_rline *line = &r->lines[idx];
@@ -346,6 +407,7 @@ static void draw_rline(cgtp_tui *tui, int y, int x, int xmax, const cgtp_rendere
 
 		cx = put_text(tui, y, cx, xmax, r->text + sp->off, sp->len, (cgtp_style)sp->style);
 	}
+	highlight_row(tui, y, x, xmax, r, line);
 }
 
 /* ------------------------------------------------------------------ */
@@ -555,7 +617,7 @@ static void draw_chat(cgtp_tui *tui)
 	int x1 = tui->main_x + tui->main_w;
 	size_t i;
 
-	if (tui->scroll > 0 && total > tui->last_total)
+	if ((tui->scroll > 0 || tui->locked) && total > tui->last_total)
 		tui->scroll += total - tui->last_total;
 	tui->last_total = total;
 	maxscroll = total > tui->chat_h ? total - tui->chat_h : 0;
@@ -649,6 +711,16 @@ static size_t count_marked(const cgtp_tui *tui)
 	return n;
 }
 
+static size_t match_total(const cgtp_tui *tui, const cgtp_match *m)
+{
+	size_t n = 0;
+	size_t i;
+
+	for (i = 0; m && i < tui->nmsgs; i++)
+		n += cgtp_match_count(m, tui->msgs[i].text, tui->msgs[i].len);
+	return n;
+}
+
 static void draw_status(cgtp_tui *tui)
 {
 	int y = tui->chat_h;
@@ -676,8 +748,9 @@ static void draw_status(cgtp_tui *tui)
 	} else {
 		snprintf(hint, sizeof hint, "%s ", T("Enter send  Alt+Enter newline  Ctrl+B chats"));
 	}
-	if (tui->scroll > 0)
-		snprintf(right, sizeof right, "\xE2\x86\x91%ld  %s", tui->scroll, hint);
+	if (tui->scroll > 0 || tui->locked)
+		snprintf(right, sizeof right, "%s\xE2\x86\x91%ld  %s", tui->locked ? "[LOCK] " : "",
+		         tui->scroll, hint);
 	else
 		snprintf(right, sizeof right, "%s", hint);
 	rwidth = (int)cgtp_text_width(right, strlen(right));
@@ -693,7 +766,17 @@ static void draw_status(cgtp_tui *tui)
 	if (tui->mode == MODE_CMDLINE) {
 		put_fill(tui, y, x0, x1, st);
 		cx = put_text(tui, y, x0, x1, &tui->cmd_prefix, 1, st);
-		put_text(tui, y, cx, x1, tui->cmd.buf ? tui->cmd.buf : "", tui->cmd.len, st);
+		cx = put_text(tui, y, cx, x1, tui->cmd.buf ? tui->cmd.buf : "", tui->cmd.len, st);
+		if (tui->cmd_prefix == '/') {
+			char found[160];
+
+			if (tui->live)
+				snprintf(found, sizeof found, "   %zu found   %s",
+				         match_total(tui, tui->live), CGTP_MATCH_HELP);
+			else
+				snprintf(found, sizeof found, "   %s", CGTP_MATCH_HELP);
+			put_text(tui, y, cx, x1, found, strlen(found), st);
+		}
 		return;
 	}
 	left = tui->flash_until > now_ms() ? tui->flash : (tui->status ? tui->status : "");
@@ -790,6 +873,25 @@ static void draw_viewer(cgtp_tui *tui)
 	curs_set(0);
 }
 
+static void draw_menu(cgtp_tui *tui)
+{
+	int x0 = tui->main_x + 2;
+	int x1 = x0 + 26 < tui->cols ? x0 + 26 : tui->cols;
+	int y0 = tui->chat_h - MENU_COUNT;
+	int i;
+
+	if (y0 < 0)
+		y0 = 0;
+	for (i = 0; i < MENU_COUNT && y0 + i < tui->chat_h; i++) {
+		cgtp_style st = i == tui->menu_sel ? CGTP_ST_SIDEBAR_SEL : CGTP_ST_STATUS;
+		char line[64];
+
+		snprintf(line, sizeof line, " %d  %s", i + 1, menu_items[i]);
+		put_fill(tui, y0 + i, x0, x1, st);
+		put_text(tui, y0 + i, x0, x1, line, strlen(line), st);
+	}
+}
+
 static void reveal_selection(cgtp_tui *tui, int dir);
 
 static void draw(cgtp_tui *tui)
@@ -809,6 +911,8 @@ static void draw(cgtp_tui *tui)
 	draw_sidebar(tui);
 	draw_chat(tui);
 	draw_status(tui);
+	if (tui->mode == MODE_MENU)
+		draw_menu(tui);
 	draw_input(tui);
 	wnoutrefresh(stdscr);
 	doupdate();
@@ -1299,35 +1403,31 @@ static void delete_block(cgtp_tui *tui, cgtp_ui_event *ev)
 
 static void open_cmdline(cgtp_tui *tui, char prefix)
 {
-	tui->return_mode = tui->mode;
+	tui->return_mode = tui->mode == MODE_MENU || tui->mode == MODE_CMDLINE ? MODE_INSERT :
+	                   tui->mode;
 	tui->mode = MODE_CMDLINE;
 	tui->cmd_prefix = prefix;
 	cgtp_input_clear(&tui->cmd);
 	tui->dirty = 1;
 }
 
-static int contains(const char *s, size_t n, const char *needle)
+/* Highlights what is typed so far, so the user sees what a pattern does. */
+static void update_live(cgtp_tui *tui)
 {
-	size_t m = strlen(needle);
-	size_t i;
-	size_t j;
+	cgtp_match_free(tui->live);
+	tui->live = NULL;
+	if (tui->mode == MODE_CMDLINE && tui->cmd_prefix == '/' && tui->cmd.len)
+		(void)cgtp_match_new(tui->cmd.buf, &tui->live);
+	tui->dirty = 1;
+}
 
-	for (i = 0; m > 0 && i + m <= n; i++) {
-		for (j = 0; j < m; j++) {
-			char a = s[i + j];
-			char b = needle[j];
-
-			if (a >= 'A' && a <= 'Z')
-				a = (char)(a - 'A' + 'a');
-			if (b >= 'A' && b <= 'Z')
-				b = (char)(b - 'A' + 'a');
-			if (a != b)
-				break;
-		}
-		if (j == m)
-			return 1;
-	}
-	return 0;
+static void set_highlight(cgtp_tui *tui, const char *pattern)
+{
+	cgtp_match_free(tui->hl);
+	tui->hl = NULL;
+	if (pattern)
+		(void)cgtp_match_new(pattern, &tui->hl);
+	tui->dirty = 1;
 }
 
 static void search(cgtp_tui *tui, int dir)
@@ -1335,8 +1435,9 @@ static void search(cgtp_tui *tui, int dir)
 	size_t mi = tui->sel_msg;
 	size_t bi = tui->sel_blk;
 	int wrapped = 0;
+	cgtp_match *m = NULL;
 
-	if (!tui->query || !current_block(tui)) {
+	if (!tui->query || !current_block(tui) || cgtp_match_new(tui->query, &m) != CGTP_OK) {
 		flash_msg(tui, "Nothing to search for");
 		return;
 	}
@@ -1351,13 +1452,15 @@ static void search(cgtp_tui *tui, int dir)
 			clamp_selection(tui);
 		}
 		b = current_block(tui);
-		if (b && contains(tui->msgs[tui->sel_msg].text + b->src.off, b->src.len, tui->query)) {
+		if (b && cgtp_match_count(m, tui->msgs[tui->sel_msg].text + b->src.off, b->src.len)) {
+			cgtp_match_free(m);
 			reveal_selection(tui, dir);
 			return;
 		}
 		if (wrapped && tui->sel_msg == mi && tui->sel_blk == bi)
 			break;
 	}
+	cgtp_match_free(m);
 	tui->sel_msg = mi;
 	tui->sel_blk = bi;
 	flash_msg(tui, T("Not found: %s"), tui->query);
@@ -1427,6 +1530,7 @@ static void run_cmdline(cgtp_tui *tui, cgtp_ui_event *ev)
 		if (!tui->query)
 			return;
 		strcpy(tui->query, line);
+		set_highlight(tui, line);
 		if (tui->mode != MODE_NORMAL)
 			enter_normal(tui);
 		search(tui, 1);
@@ -1444,6 +1548,7 @@ static void run_cmdline(cgtp_tui *tui, cgtp_ui_event *ev)
 		delete_block(tui, ev);
 	} else if (strcmp(line, "noh") == 0) {
 		clear_marks(tui);
+		set_highlight(tui, NULL);
 	} else if (line[0] == 'w' && strchr(line, ' ')) {
 		save_command(tui, line, ev);
 	} else {
@@ -1471,6 +1576,225 @@ static void handle_cmdline_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_ev
 	} else if (!is_code && ch >= 32 && ch <= 0x10FFFF && !(ch >= 0xD800 && ch <= 0xDFFF)) {
 		cgtp_input_insert_cp(&tui->cmd, (uint32_t)ch);
 	}
+	update_live(tui);
+}
+
+static void copy_prompt(cgtp_tui *tui, int clear)
+{
+	if (!tui->input.len) {
+		flash_msg(tui, T("Nothing to copy"));
+		return;
+	}
+	copy_text(tui, tui->input.buf, tui->input.len);
+	if (clear) {
+		cgtp_input_clear(&tui->input);
+		tui->in_scroll = 0;
+	}
+}
+
+static void run_menu(cgtp_tui *tui, int item, cgtp_ui_event *ev)
+{
+	tui->mode = MODE_INSERT;
+	tui->dirty = 1;
+	switch (item) {
+	case 0: copy_prompt(tui, 0); break;
+	case 1: copy_prompt(tui, 1); break;
+	case 2:
+		cgtp_input_clear(&tui->input);
+		tui->in_scroll = 0;
+		break;
+	case 3: open_cmdline(tui, ':'); break;
+	case 4:
+		free(tui->event_text);
+		tui->event_text = malloc(6);
+		if (tui->event_text) {
+			memcpy(tui->event_text, "/help", 6);
+			set_event(tui, ev, CGTP_UI_EV_SUBMIT, 0);
+		}
+		break;
+	default: break;
+	}
+}
+
+static void handle_menu_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_event *ev)
+{
+	tui->dirty = 1;
+	if ((is_code && ch == KEY_UP) || (!is_code && ch == 'k'))
+		tui->menu_sel = (tui->menu_sel + MENU_COUNT - 1) % MENU_COUNT;
+	else if ((is_code && ch == KEY_DOWN) || (!is_code && ch == 'j'))
+		tui->menu_sel = (tui->menu_sel + 1) % MENU_COUNT;
+	else if ((is_code && ch == KEY_ENTER) || (!is_code && (ch == '\r' || ch == '\n')))
+		run_menu(tui, tui->menu_sel, ev);
+	else if (!is_code && ch >= '1' && ch < '1' + MENU_COUNT)
+		run_menu(tui, (int)(ch - '1'), ev);
+	else
+		tui->mode = MODE_INSERT;
+}
+
+static void toggle_lock(cgtp_tui *tui)
+{
+	tui->locked = !tui->locked;
+	flash_msg(tui, tui->locked ? "Scroll lock on: the view stays where it is" :
+	                             "Scroll lock off");
+	if (!tui->locked)
+		tui->scroll = 0;
+}
+
+/* The message and block shown at screen row `y`, as draw_chat placed them. */
+static int block_at(cgtp_tui *tui, int y, size_t *mi, size_t *bi)
+{
+	long total = total_rows(tui);
+	long row = view_top(tui, total) + y;
+	long pos = 0;
+	size_t i;
+	size_t j;
+
+	for (i = 0; i < tui->nmsgs; i++) {
+		long at = pos + 1;
+
+		for (j = 0; j < tui->msgs[i].nblocks; j++) {
+			long n = (long)tui->msgs[i].blocks[j].r.nlines;
+
+			if (row >= at && row < at + n) {
+				*mi = i;
+				*bi = j;
+				return 1;
+			}
+			at += n + 1;
+		}
+		pos += msg_rows(&tui->msgs[i]);
+	}
+	return 0;
+}
+
+/* Wheel scrolls, a click selects, the right button opens the prompt menu. */
+static void handle_mouse(cgtp_tui *tui, cgtp_ui_event *ev)
+{
+	MEVENT m;
+	int viewer = tui->mode == MODE_VIEWER || tui->mode == MODE_APPROVAL;
+	long wheel = 0;
+
+	if (getmouse(&m) != OK)
+		return;
+	tui->dirty = 1;
+	if (m.bstate & BUTTON4_PRESSED)
+		wheel = WHEEL_ROWS;
+#if NCURSES_MOUSE_VERSION > 1
+	if (m.bstate & BUTTON5_PRESSED)
+		wheel = -WHEEL_ROWS;
+#endif
+	if (wheel) {
+		if (viewer)
+			tui->viewer.scroll -= wheel;
+		else
+			scroll_by(tui, wheel);
+		return;
+	}
+	if (viewer || tui->mode == MODE_CMDLINE)
+		return;
+	if (m.bstate & (BUTTON3_PRESSED | BUTTON3_CLICKED)) {
+		tui->mode = MODE_MENU;
+		tui->menu_sel = 0;
+		return;
+	}
+	if (!(m.bstate & (BUTTON1_PRESSED | BUTTON1_CLICKED)))
+		return;
+	if (tui->mode == MODE_MENU) {
+		int item = m.y - (tui->chat_h - MENU_COUNT);
+
+		if (item >= 0 && item < MENU_COUNT)
+			run_menu(tui, item, ev);
+		else
+			tui->mode = MODE_INSERT;
+	} else if (tui->sidebar_w && m.x < tui->sidebar_w) {
+		int list_h = tui->rows - 2;
+		int first = (int)tui->sel >= list_h ? (int)tui->sel - list_h + 1 : 0;
+		size_t index = (size_t)(first + m.y - 1);
+
+		if (m.y >= 1 && index < tui->nconvs) {
+			tui->sel = index;
+			set_event(tui, ev, CGTP_UI_EV_SWITCH, tui->convs[index].id);
+		}
+	} else if (m.y > tui->chat_h) {
+		tui->mode = MODE_INSERT;
+	} else if (m.y < tui->chat_h) {
+		size_t mi;
+		size_t bi;
+
+		if (block_at(tui, m.y, &mi, &bi)) {
+			tui->mode = MODE_NORMAL;
+			tui->sel_msg = mi;
+			tui->sel_blk = bi;
+		}
+	}
+}
+
+/* Large pastes become attachments; small ones are typed as they are. */
+static void end_paste(cgtp_tui *tui, cgtp_ui_event *ev)
+{
+	size_t lines = 0;
+	size_t i;
+	char *text;
+
+	tui->pasting = 0;
+	tui->dirty = 1;
+	if (!tui->paste.len)
+		return;
+	for (i = 0; i < tui->paste.len; i++)
+		lines += tui->paste.data[i] == '\n';
+	if (tui->mode == MODE_CMDLINE) {
+		for (i = 0; i < tui->paste.len; i++) {
+			if (tui->paste.data[i] == '\n')
+				tui->paste.data[i] = ' ';
+		}
+		cgtp_input_insert(&tui->cmd, tui->paste.data, tui->paste.len);
+		update_live(tui);
+	} else if (tui->mode != MODE_VIEWER && tui->mode != MODE_APPROVAL) {
+		tui->mode = MODE_INSERT;
+		if (!tui->editing &&
+		    (tui->paste.len > LARGE_PASTE_BYTES || lines >= LARGE_PASTE_LINES) &&
+		    (text = cgtp_buf_steal(&tui->paste, NULL)) != NULL) {
+			free(tui->event_text);
+			tui->event_text = text;
+			set_event(tui, ev, CGTP_UI_EV_PASTE, 0);
+		} else if (tui->paste.len) {
+			cgtp_input_insert(&tui->input, tui->paste.data, tui->paste.len);
+		}
+	}
+	cgtp_buf_reset(&tui->paste);
+}
+
+static void collect_paste(cgtp_tui *tui, wint_t ch)
+{
+	char utf8[4];
+	size_t n;
+
+	if (ch == '\r')
+		ch = '\n';
+	if ((ch < 32 && ch != '\n' && ch != '\t') || ch == 127 || ch > 0x10FFFF ||
+	    (ch >= 0xD800 && ch <= 0xDFFF))
+		return;
+	if (ch < 0x80) {
+		utf8[0] = (char)ch;
+		n = 1;
+	} else if (ch < 0x800) {
+		utf8[0] = (char)(0xC0 | (ch >> 6));
+		utf8[1] = (char)(0x80 | (ch & 0x3F));
+		n = 2;
+	} else if (ch < 0x10000) {
+		utf8[0] = (char)(0xE0 | (ch >> 12));
+		utf8[1] = (char)(0x80 | ((ch >> 6) & 0x3F));
+		utf8[2] = (char)(0x80 | (ch & 0x3F));
+		n = 3;
+	} else {
+		utf8[0] = (char)(0xF0 | (ch >> 18));
+		utf8[1] = (char)(0x80 | ((ch >> 12) & 0x3F));
+		utf8[2] = (char)(0x80 | ((ch >> 6) & 0x3F));
+		utf8[3] = (char)(0x80 | (ch & 0x3F));
+		n = 4;
+	}
+	if (tui->paste.len + n <= MAX_PASTE)
+		(void)cgtp_buf_append(&tui->paste, utf8, n);
 }
 
 static void handle_viewer_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_event *ev)
@@ -1568,6 +1892,9 @@ static void handle_escape(cgtp_tui *tui, cgtp_ui_event *ev)
 		close_viewer(tui);
 	} else if (tui->mode == MODE_CMDLINE) {
 		tui->mode = tui->return_mode;
+		update_live(tui);
+	} else if (tui->mode == MODE_MENU) {
+		tui->mode = MODE_INSERT;
 	} else if (tui->busy) {
 		set_event(tui, ev, CGTP_UI_EV_CANCEL, 0);
 	} else if (tui->editing) {
@@ -1783,6 +2110,56 @@ static void handle_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_event *ev)
 		tui->dirty = 1;
 		return;
 	}
+	if (is_code && ch == KEY_PASTE_BEGIN) {
+		tui->pasting = 1;
+		cgtp_buf_reset(&tui->paste);
+		return;
+	}
+	if (is_code && ch == KEY_PASTE_END) {
+		if (tui->pasting)
+			end_paste(tui, ev);
+		return;
+	}
+	if (tui->pasting) {
+		if (!is_code)
+			collect_paste(tui, ch);
+		return;
+	}
+	if (is_code && ch == KEY_MOUSE) {
+		handle_mouse(tui, ev);
+		return;
+	}
+	/* Terminals send no scroll lock, and Pause only on the console. */
+	if (is_code && (ch == KEY_PAUSE_PRESSED || ch == KEY_F(8))) {
+		set_event(tui, ev, CGTP_UI_EV_PAUSE, 0);
+		return;
+	}
+	if (is_code && ch == KEY_F(9)) {
+		toggle_lock(tui);
+		return;
+	}
+	if (is_code && ch == KEY_F(3) && tui->mode != MODE_APPROVAL && tui->mode != MODE_VIEWER) {
+		if (tui->mode != MODE_NORMAL)
+			enter_normal(tui);
+		search(tui, 1);
+		return;
+	}
+	if (tui->mode == MODE_MENU && !(!is_code && ch == 27)) {
+		handle_menu_key(tui, ch, is_code, ev);
+		return;
+	}
+	if (!is_code && (ch == 6 || ch == 15) &&
+	    (tui->mode == MODE_INSERT || tui->mode == MODE_NORMAL || tui->mode == MODE_PANEL)) {
+		/* Ctrl+F searches as you type, Ctrl+O opens the prompt menu. */
+		if (ch == 6) {
+			open_cmdline(tui, '/');
+		} else {
+			tui->mode = MODE_MENU;
+			tui->menu_sel = 0;
+			tui->dirty = 1;
+		}
+		return;
+	}
 	if (!is_code && ch != 27) {
 		if (tui->mode == MODE_VIEWER || tui->mode == MODE_APPROVAL) {
 			handle_viewer_key(tui, ch, is_code, ev);
@@ -1877,7 +2254,8 @@ static void handle_key(cgtp_tui *tui, wint_t ch, int is_code, cgtp_ui_event *ev)
 	case MODE_PANEL: handle_panel_key(tui, ch, is_code, ev); break;
 	case MODE_CMDLINE:
 	case MODE_VIEWER:
-	case MODE_APPROVAL: break;
+	case MODE_APPROVAL:
+	case MODE_MENU: break;
 	}
 }
 
@@ -1917,6 +2295,16 @@ static cgtp_err tui_open(const cgtp_tui_options *options, cgtp_tui **out)
 	nonl();
 	keypad(stdscr, TRUE);
 	set_escdelay(25);
+	define_key("\033[200~", KEY_PASTE_BEGIN);
+	define_key("\033[201~", KEY_PASTE_END);
+	define_key("\033[P", KEY_PAUSE_PRESSED);
+	tui->mouse = options && options->mouse;
+	if (tui->mouse) {
+		mousemask(ALL_MOUSE_EVENTS, NULL);
+		mouseinterval(0);
+	}
+	(void)putp("\033[?2004h");
+	(void)fflush(stdout);
 	if (has_colors()) {
 		start_color();
 		use_default_colors();
@@ -1935,9 +2323,13 @@ static void tui_close(cgtp_tui *tui)
 		return;
 	if (tui->screen) {
 		curs_set(1);
+		(void)putp("\033[?2004l");
 		endwin();
 		delscreen(tui->screen);
 	}
+	cgtp_match_free(tui->hl);
+	cgtp_match_free(tui->live);
+	cgtp_buf_free(&tui->paste);
 	for (i = 0; i < tui->nmsgs; i++)
 		free_msg(&tui->msgs[i]);
 	free(tui->msgs);
@@ -2006,7 +2398,7 @@ static int tui_poll(cgtp_tui *tui, int timeout_ms, cgtp_ui_event *ev)
 		tui->last_poll = now;
 	}
 	tick(tui);
-	if (tui->dirty && !peek_key(tui))
+	if (tui->dirty && !tui->pasting && !peek_key(tui))
 		draw(tui);
 
 	if (tui->pending_valid) {
@@ -2024,7 +2416,32 @@ static int tui_poll(cgtp_tui *tui, int timeout_ms, cgtp_ui_event *ev)
 		return 0;
 	}
 	handle_key(tui, ch, rc == KEY_CODE_YES, ev);
+	/* A paste arrives as a flood of keys; take it in one go. */
+	while (tui->pasting && ev->type == CGTP_UI_EV_NONE) {
+		wtimeout(stdscr, 200);
+		rc = get_wch(&ch);
+		if (rc == ERR)
+			break;
+		handle_key(tui, ch, rc == KEY_CODE_YES, ev);
+	}
 	return ev->type != CGTP_UI_EV_NONE;
+}
+
+static void tui_set_search(cgtp_tui *tui, const char *pattern)
+{
+	set_highlight(tui, pattern);
+	free(tui->query);
+	tui->query = pattern ? malloc(strlen(pattern) + 1) : NULL;
+	if (tui->query)
+		strcpy(tui->query, pattern);
+}
+
+static cgtp_err tui_insert_input(cgtp_tui *tui, const char *text)
+{
+	if (tui->mode != MODE_APPROVAL && tui->mode != MODE_VIEWER)
+		tui->mode = MODE_INSERT;
+	tui->dirty = 1;
+	return cgtp_input_insert(&tui->input, text, strlen(text));
 }
 
 static void tui_clear_messages(cgtp_tui *tui)
@@ -2252,9 +2669,11 @@ static void tui_set_view(cgtp_tui *tui, const cgtp_ui_view *view)
 static void tui_suspend(cgtp_tui *tui)
 {
 	def_prog_mode();
+	(void)putp("\033[?2004l");
 	endwin();
 	cgtp_proc_suspend_self();
 	reset_prog_mode();
+	(void)putp("\033[?2004h");
 	clearok(stdscr, TRUE);
 	tui->last_poll = now_ms();
 	tui->dirty = 1;
@@ -2317,7 +2736,9 @@ static const cgtp_tui_iface tui_iface = {
 	tui_get_view,
 	tui_set_view,
 	tui_suspend,
-	tui_alert
+	tui_alert,
+	tui_set_search,
+	tui_insert_input
 };
 
 static const cgtp_module_info tui_info = {

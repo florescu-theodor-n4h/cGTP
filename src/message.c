@@ -55,6 +55,7 @@ void cgtp_message_free(cgtp_message *msg)
 	if (!msg)
 		return;
 	free(msg->text);
+	free(msg->expanded);
 	free(msg);
 }
 
@@ -110,6 +111,9 @@ char *cgtp_message_splice(const cgtp_message *msg, size_t off, size_t len, const
 void cgtp_message_take_text(cgtp_message *msg, char *text, size_t len)
 {
 	free(msg->text);
+	/* An edited message is sent as edited. */
+	free(msg->expanded);
+	msg->expanded = NULL;
 	msg->text = text;
 	msg->len = len;
 	msg->cap = len + 1;

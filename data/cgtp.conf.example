@@ -32,8 +32,49 @@ sidebar=false
 # variable, which always overrides this setting. Prefer the environment.
 # api_key=
 
-# Front end: tui (terminal) or x11 (Athena window, if built).
+# Front end: tui (terminal), x11 (Athena window) or web (browser, loopback).
 # frontend=tui
+# web_port=8737
+
+# Mouse in the terminal (wheel, click to select, right click for the prompt
+# menu). Shift+drag still selects text.
+# mouse=true
+
+# ---------------------------------------------------------------------------
+# Cost and limits. Prices are yours to fill in (they change): currency units
+# per million tokens, INPUT:OUTPUT[:CACHE_READ:CACHE_WRITE].
+# ---------------------------------------------------------------------------
+
+# price.claude-sonnet-4-5=3:15
+# price.currency=USD
+# budget.request=0.50
+# budget.conversation=5
+# budget.day=10
+# budget.warn_percent=80
+# budget.tool_rounds=12
+# budget.seconds=600
+
+# Folders whose files "@path" may put into a message (default: ".").
+# files.roots=.,/home/me/notes
+
+# A second, cheap model that must agree before the assistant may remove a
+# pin you wrote (without it, your pins are never removed by the model).
+# pins.duck_model=claude-haiku-4-5
+
+# ---------------------------------------------------------------------------
+# /ide and /fleet. Programs only ever run in a separate build root, never on
+# the host: a bubblewrap root (or a docker image, not yet tested).
+# ---------------------------------------------------------------------------
+
+# ide.container=bwrap
+# ide.root=/srv/buildroot
+# ide.image=my-build-image
+# ide.network=false
+# ide.timeout=600
+# Extra ordering: this step needs those first (templates or script names).
+# ide.after.test_and_debugx11.pl=build_and_test.pl
+# fleet.agents=4
+# fleet.budget=2
 
 # Clipboard backend: auto, osc52, xterm, wayland (wl-copy) or x11.
 # clipboard=auto
@@ -45,6 +86,8 @@ sidebar=false
 # Brave Search through its MCP server (needs Node.js and BRAVE_API_KEY in
 # the environment). Only the tools in the allow list are offered.
 # mcp_brave=true
+# Start the server on the model's first search, not on the first message.
+# mcp_lazy=true
 # npx_path=npx
 # mcp_brave_package=@brave/brave-search-mcp-server
 # mcp_brave_tools=brave_web_search,brave_news_search,brave_llm_context

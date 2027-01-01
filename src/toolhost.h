@@ -26,6 +26,12 @@ typedef struct cgtp_tool_def {
 
 typedef void (*cgtp_notice_fn)(void *userdata, const char *message);
 
+/*
+ * A tool result starting with this, then "<media type>\n<base64 data>", is
+ * handed to the model as a picture.
+ */
+#define CGTP_TOOL_IMAGE_PREFIX "\x1e" "cgtp-image:"
+
 typedef struct cgtp_tool_host {
 	void *self;
 	/* Gets the tools ready and returns them. Unavailable ones are left

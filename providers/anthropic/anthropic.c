@@ -324,6 +324,15 @@ static cgtp_err error_type_to_code(const char *type)
 	return CGTP_ERR_HTTP;
 }
 
+static void read_input_usage(cgtp_provider_result *res, const cgtp_json *usage)
+{
+	res->input_tokens = (long)cgtp_json_number(cgtp_json_get(usage, "input_tokens"));
+	res->cache_read_tokens =
+		(long)cgtp_json_number(cgtp_json_get(usage, "cache_read_input_tokens"));
+	res->cache_write_tokens =
+		(long)cgtp_json_number(cgtp_json_get(usage, "cache_creation_input_tokens"));
+}
+
 static int on_sse_event(void *userdata, const cgtp_sse_event *ev)
 {
 	struct send_ctx *ctx = userdata;
@@ -371,7 +380,7 @@ static int on_sse_event(void *userdata, const cgtp_sse_event *ev)
 	} else if (strcmp(type, "message_start") == 0) {
 		const cgtp_json *usage = cgtp_json_get(cgtp_json_get(root, "message"), "usage");
 
-		res->input_tokens = (long)cgtp_json_number(cgtp_json_get(usage, "input_tokens"));
+		read_input_usage(res, usage);
 	} else if (strcmp(type, "message_delta") == 0) {
 		copy_stop_reason(res, cgtp_json_get(cgtp_json_get(root, "delta"), "stop_reason"));
 		res->output_tokens = (long)cgtp_json_number(cgtp_json_get(cgtp_json_get(root, "usage"), "output_tokens"));
@@ -501,7 +510,7 @@ static void parse_plain_response(struct send_ctx *ctx, cgtp_provider_result *res
 			res->code = CGTP_ERR_NOMEM;
 		cgtp_buf_free(&turn);
 	}
-	res->input_tokens = (long)cgtp_json_number(cgtp_json_get(cgtp_json_get(root, "usage"), "input_tokens"));
+	read_input_usage(res, cgtp_json_get(root, "usage"));
 	res->output_tokens = (long)cgtp_json_number(cgtp_json_get(cgtp_json_get(root, "usage"), "output_tokens"));
 	cgtp_json_free(root);
 }

@@ -6,12 +6,14 @@ summary. License: AGPL-3.0-or-later (every source file carries an SPDX header).
 
 ## What cgtp is
 
-A minimal native C terminal chat client for the Claude API. It is NOT an
-agent: no autonomous workflows, no file access. Tools exist only as the
-closed, opt-in set in `src/tools.c` (Brave Search over MCP, interpreters
-behind a verified sandbox, each run approved by the user). Never add a tool
-that runs without the sandbox checks of `src/sandbox.c`, never let the model
-choose programs or paths, and do not add features nobody asked for.
+A minimal native C terminal chat client for the Claude API. By default it is
+NOT an agent: no autonomous workflows, no file access. The model only gets
+files the user names with `@`. Tools are a closed, opt-in set (`src/tools.c`
+and the tool modules). `/ide` and `/fleet` are explicit user modes: file
+access only inside the project (`src/project.c`), programs only inside a
+registered build root, never on the host, always approved. Never add a tool
+that runs a program without that isolation, and do not add features nobody
+asked for.
 
 ## Build, test, run
 
@@ -36,7 +38,8 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
 
 ## Hard constraints (do not break)
 
-1. C99 baseline (`c_std=c99`). C11 `<threads.h>` is enabled with
+1. C99 baseline (`c_std=c99`); `src/depgraph.c` and its test are C11 by
+   request. C11 `<threads.h>` is enabled with
    `-D_ISOC11_SOURCE`, not by raising the language standard. No pthreads,
    no detached threads. If threads are unavailable the configure step fails.
 2. No POSIX APIs in application code: no `dlopen`, `mkdir`, `getcwd`,
@@ -47,7 +50,8 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
    `src/sandbox.c` (built with `-D_XOPEN_SOURCE=700`): child processes go
    through `posix_spawn` there, never `system()`, `popen()` or a shell.
 3. Allowed third-party libraries: libltdl, ncursesw, sqlite3, libcurl, the
-   `prettyprint` subproject, and optionally libX11/libXt/libXaw for the X11
+   `prettyprint` and `bittyhttp` (web front end, MIT) subprojects, and
+   optionally libX11/libXt/libXaw for the X11
    modules. Anything new needs a Meson wrap or an installed shared library,
    agreed first. External programs (`wl-copy`, `npx`, sandbox launchers) are
    optional and only started through `libcgtp_process`.
@@ -92,6 +96,9 @@ See `MODULES.md` for the dependency graph; keep it current.
 | `data/locale/` | translation catalogs (`.po`) |
 | `tests/` | `test_core`, `test_render`, `test_storage`, `test_export`, `test_process`, `test_tools`, `test_modules.sh`, `test_network.sh`, `test_sandbox.sh`, `test_clip_x11` |
 | `subprojects/` | `prettyprint.wrap` and its Meson overlay |
+| `src/match`, `usage`, `expand`, `project`, `diff`, `depgraph` | search patterns, cost and limits, `@` inclusion, safe project files, unified diffs, dependency graphs |
+| `src/features.c`, `src/fleet.c` | commands, pins, activity, `/ide`, `/fleet` (part of module `app`) |
+| `modules/ide/`, `modules/index/`, `tui/web.c` | `/ide` tools, project index, web front end |
 | `docs/TIMELINE.md` | project history by phase |
 
 ## Conventions

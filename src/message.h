@@ -28,6 +28,9 @@ typedef struct cgtp_message {
 	size_t len;
 	size_t cap;
 	time_t timestamp;
+	/* What the model receives when it differs from `text` (inlined @files
+	 * and pastes), else NULL. */
+	char *expanded;
 } cgtp_message;
 
 CGTP_API const char *cgtp_role_name(cgtp_role role);

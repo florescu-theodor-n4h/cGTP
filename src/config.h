@@ -68,7 +68,15 @@ typedef struct cgtp_config {
 	char **extra_keys;
 	char **extra_values;
 	size_t extra_count;
+	int mcp_lazy; /* start MCP servers on first use */
+	int mouse;    /* terminal mouse support */
+	int web_port;
 } cgtp_config;
+
+/* "price.", "budget." and other settings that belong to the program. */
+CGTP_API int cgtp_config_is_core_key(const char *key);
+/* The value of a dotted setting, or NULL. */
+CGTP_API const char *cgtp_config_extra(const cgtp_config *cfg, const char *key);
 
 CGTP_API cgtp_err cgtp_config_defaults(cgtp_config *cfg);
 CGTP_API void cgtp_config_free(cgtp_config *cfg);
