@@ -17,12 +17,16 @@
 #include "build_config.h"
 #include "export.h"
 #include "i18n.h"
+#include "process.h"
 
 #define POLL_IDLE_MS 100
 #define POLL_BUSY_MS 30
 #define SHUTDOWN_WAIT_MS 5000
 #define DRAFT_SAVE_SECONDS 2
 #define SUMMARY_HINT_TOKENS 100000
+#define COMPACT_TOKENS 100000
+/* Recent messages compaction leaves as they are. */
+#define COMPACT_KEEP 4
 
 static void usage(FILE *out)
 {
@@ -33,6 +37,7 @@ static void usage(FILE *out)
 	      "  --config FILE   read settings from FILE (default: $CGTP_CONFIG or ~/.cgtp.conf)\n"
 	      "  --help          show this help\n"
 	      "  --version       show the version\n"
+	      "  --noclobber     never write to stored chats; changes become new ones\n"
 	      "\n"
 	      "The API key is read from the ANTHROPIC_API_KEY environment variable.\n",
 	      out);
@@ -61,6 +66,8 @@ static const char *active_model(const struct app *app)
 	/* A locked policy wins over models stored with older chats. */
 	if (app->cfg.policy_lock_model)
 		return app->cfg.model;
+	if (app->request_model[0])
+		return app->request_model;
 	if (app->ide_model[0])
 		return app->ide_model;
 	return app->conv && app->conv->model && *app->conv->model ? app->conv->model : app->cfg.model;
@@ -239,11 +246,19 @@ static void save_draft(struct app *app)
 /* Applies what belongs to a chat when it becomes the open one. */
 static void enter_conversation(struct app *app)
 {
+	size_t i;
+
 	free(app->context);
 	app->context = NULL;
 	app->interrupted = 0;
 	show_conversation(app);
-	if (app->provider_iface->set_model(app->provider, active_model(app)) != CGTP_OK)
+	app->ui->history_clear(app->tui);
+	for (i = 0; i < app->conv->count; i++) {
+		if (app->conv->messages[i]->role == CGTP_ROLE_USER &&
+		    app->ui->history_add(app->tui, app->conv->messages[i]->text) != CGTP_OK)
+			break;
+	}
+	if (app_select_model(app, active_model(app)) != CGTP_OK)
 		notice(app, "Error: could not select the model of this chat");
 	if (app->ui->set_draft(app->tui, app->conv->draft) != CGTP_OK)
 		notice(app, "Error: could not restore the draft");
@@ -276,6 +291,54 @@ static char *compose_context(const char *context, const cgtp_message *last)
 	return out;
 }
 
+/* Rough size of what a request would carry, at four bytes a token. */
+static long history_tokens(const struct app *app)
+{
+	size_t bytes = strlen(app->conv->summary);
+	size_t i;
+
+	for (i = app->conv->summary_upto; i < app->conv->count; i++)
+		bytes += strlen(sent_text(app->conv->messages[i]));
+	return (long)(bytes / 4);
+}
+
+static int start_summary_upto(struct app *app, size_t upto);
+
+/*
+ * Old messages of a long chat are replaced by a summary before the next
+ * request, written by the cheapest model available. Non-zero when the
+ * request now waits for that.
+ */
+static int compact_first(struct app *app)
+{
+	const char *value = cgtp_config_extra(&app->cfg, "compact.tokens");
+	long limit = value ? strtol(value, NULL, 10) : COMPACT_TOKENS;
+	char model[sizeof app->request_model];
+	size_t upto;
+
+	if (limit <= 0 || app->compacting < 0 || app->context || app->conv->count <= COMPACT_KEEP ||
+	    history_tokens(app) <= limit)
+		return 0;
+	upto = app->conv->count - COMPACT_KEEP;
+	while (upto > 0 && app->conv->messages[upto]->role != CGTP_ROLE_USER)
+		upto--;
+	if (upto < app->conv->summary_upto + 2)
+		return 0;
+	app_cheapest_model(app, model, sizeof model);
+	if (app_select_model(app, model) != CGTP_OK)
+		return 0;
+	snprintf(app->request_model, sizeof app->request_model, "%s", model);
+	app->compacting = 1;
+	if (!start_summary_upto(app, upto)) {
+		app->compacting = 0;
+		app->request_model[0] = '\0';
+		(void)app_select_model(app, active_model(app));
+		return 0;
+	}
+	notice(app, "Compacting older messages with %s...", model);
+	return 1;
+}
+
 static void start_request(struct app *app, int resume)
 {
 	cgtp_chat_message *msgs;
@@ -286,6 +349,8 @@ static void start_request(struct app *app, int resume)
 	cgtp_err err;
 
 	if (app->conv->count == 0 || !features_allow_request(app))
+		return;
+	if (!resume && compact_first(app))
 		return;
 	cgtp_buf_init(&pins);
 	if (features_pin_preamble(app, &pins) != CGTP_OK) {
@@ -348,7 +413,9 @@ static void start_request(struct app *app, int resume)
 		       strchr(" \t\r\n", msgs[count - 1].text[msgs[count - 1].len - 1]))
 			msgs[count - 1].len--;
 	}
-	err = cgtp_api_submit(app->api, msgs, count, NULL, &app->generation);
+	helpers_set_model(app, active_model(app));
+	err = cgtp_api_submit(app->api, msgs, count, app_system_prompt(app, history_tokens(app)),
+	                      &app->generation);
 	free(msgs);
 	free(composed);
 	cgtp_buf_free(&pins);
@@ -376,7 +443,7 @@ static cgtp_err add_user_message(struct app *app, const char *text, size_t len)
 		return CGTP_ERR_NOMEM;
 	if (!*app->conv->model)
 		cgtp_conversation_set_model(app->conv, app->cfg.model);
-	if (!features_expand(app, msg)) {
+	if (!features_expand(app, msg) || !grant_expand(app, msg)) {
 		cgtp_message_free(msg);
 		return CGTP_ERR_INVALID;
 	}
@@ -469,19 +536,33 @@ static void on_api_text(struct app *app, const cgtp_api_event *ev)
 }
 
 static void start_summary(struct app *app);
+static void fork_summary(struct app *app, const char *summary);
 
 static void on_summary_done(struct app *app, const cgtp_api_event *ev)
 {
 	const cgtp_provider_result *res = &ev->result;
+	int compacting = app->compacting;
+	int forking = app->forking;
+
+	app->compacting = 0;
+	app->forking = 0;
 
 	app->summarizing = 0;
 	app->awaiting = 0;
 	app->ui->set_busy(app->tui, 0);
 	features_usage(app, res);
 	cgtp_api_set_tools(app->api, cgtp_tools_host(app->tools));
+	if (app->request_model[0]) {
+		app->request_model[0] = '\0';
+		(void)app_select_model(app, active_model(app));
+	}
 	if (ev->type != CGTP_API_EV_DONE || app->summary_text.len == 0) {
 		notice(app, "The summary could not be made: %s",
 		       res->message[0] ? res->message : "no text came back");
+		/* Compaction only saves money; the question still goes out. */
+		compacting = compacting && res->code != CGTP_ERR_CANCELLED;
+	} else if (forking) {
+		fork_summary(app, app->summary_text.data);
 	} else if (app->summary_upto > app->conv->count ||
 	           cgtp_conversation_set_summary(app->conv, app->summary_text.data,
 	                                         app->summary_upto) != CGTP_OK) {
@@ -494,6 +575,50 @@ static void on_summary_done(struct app *app, const cgtp_api_event *ev)
 	}
 	cgtp_buf_free(&app->summary_text);
 	update_status(app, NULL);
+	if (compacting) {
+		/* Should the summary have failed, start_request must not retry it. */
+		if (history_tokens(app) > 0)
+			app->compacting = -1;
+		start_request(app, 0);
+		app->compacting = 0;
+	}
+}
+
+/*
+ * The MCP tool list is kept between runs, so the server only starts when a
+ * tool is used. It belongs to one package.
+ */
+static const char *mcp_package(const struct app *app)
+{
+	return app->cfg.mcp_brave_package ? app->cfg.mcp_brave_package : CGTP_DEFAULT_BRAVE_PACKAGE;
+}
+
+static void restore_catalog(struct app *app)
+{
+	const char *package = mcp_package(app);
+	size_t n = strlen(package);
+	char *value = NULL;
+
+	if (app->store && app->tools &&
+	    cgtp_storage_get_setting(app->store, "mcp.catalog", &value) == CGTP_OK &&
+	    strncmp(value, package, n) == 0 && value[n] == '\n')
+		cgtp_tools_set_catalog(app->tools, value + n + 1);
+	free(value);
+}
+
+static void keep_catalog(struct app *app)
+{
+	char *catalog = cgtp_tools_take_catalog(app->tools);
+	cgtp_buf value;
+
+	cgtp_buf_init(&value);
+	if (catalog && app->store && cgtp_buf_append_str(&value, mcp_package(app)) == CGTP_OK &&
+	    cgtp_buf_append_str(&value, "\n") == CGTP_OK &&
+	    cgtp_buf_append_str(&value, catalog) == CGTP_OK &&
+	    cgtp_storage_set_setting(app->store, "mcp.catalog", value.data) != CGTP_OK)
+		notice(app, "Warning: the tool list could not be saved");
+	cgtp_buf_free(&value);
+	free(catalog);
 }
 
 static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
@@ -512,6 +637,7 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 	app->ui->ask_approval(app->tui, NULL, NULL);
 	app->ui->set_busy(app->tui, 0);
 	finish_pending(app);
+	keep_catalog(app);
 	features_usage(app, res);
 	app->interrupted = ev->type != CGTP_API_EV_DONE && partial;
 
@@ -551,6 +677,7 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 	if (ev->type == CGTP_API_EV_DONE && res->input_tokens > SUMMARY_HINT_TOKENS && !app->summary_wanted)
 		notice(app, "This conversation is long (%ld input tokens). /summarize keeps it focused "
 		            "and cheaper.", res->input_tokens);
+	debug_after_reply(app, res);
 	if (app->summary_wanted) {
 		app->summary_wanted = 0;
 		start_summary(app);
@@ -559,6 +686,20 @@ static void on_api_terminal(struct app *app, const cgtp_api_event *ev)
 
 /* Asks the model for a summary of everything not yet summarised. */
 static void start_summary(struct app *app)
+{
+	if (app->awaiting) {
+		app->summary_wanted = 1;
+		return;
+	}
+	if (app->conv->count < 2 || app->conv->count - app->conv->summary_upto < 2) {
+		notice(app, "%s", T("There is not enough new conversation to summarise."));
+		return;
+	}
+	(void)start_summary_upto(app, app->conv->count);
+}
+
+/* Asks for a summary of the first `upto` messages; zero when it did not start. */
+static int start_summary_upto(struct app *app, size_t upto)
 {
 	static const char ask[] =
 		"Write a summary of our conversation so far that lets us continue it without the "
@@ -570,27 +711,19 @@ static void start_summary(struct app *app)
 	size_t i;
 	cgtp_err err;
 
-	if (app->awaiting) {
-		app->summary_wanted = 1;
-		return;
-	}
-	if (app->conv->count < 2 || app->conv->count - app->conv->summary_upto < 2) {
-		notice(app, "%s", T("There is not enough new conversation to summarise."));
-		return;
-	}
 	if (!features_allow_request(app))
-		return;
+		return 0;
 	msgs = calloc(app->conv->count + 2, sizeof *msgs);
 	if (!msgs) {
 		notice(app, "Error: out of memory");
-		return;
+		return 0;
 	}
 	if (*app->conv->summary) {
 		msgs[count].role = "user";
 		msgs[count].text = app->conv->summary;
 		msgs[count++].len = strlen(app->conv->summary);
 	}
-	for (i = app->conv->summary_upto; i < app->conv->count; i++) {
+	for (i = app->conv->summary_upto; i < upto; i++) {
 		if (count == 0 && app->conv->messages[i]->role != CGTP_ROLE_USER)
 			continue;
 		msgs[count].role = cgtp_role_name(app->conv->messages[i]->role);
@@ -607,14 +740,15 @@ static void start_summary(struct app *app)
 	if (err != CGTP_OK) {
 		cgtp_api_set_tools(app->api, cgtp_tools_host(app->tools));
 		notice(app, "Error: could not start the summary: %s", cgtp_strerror(err));
-		return;
+		return 0;
 	}
 	cgtp_buf_init(&app->summary_text);
 	app->summarizing = 1;
-	app->summary_upto = app->conv->count;
+	app->summary_upto = upto;
 	app->awaiting = 1;
 	app->ui->set_busy(app->tui, 1);
 	update_status(app, "summarising");
+	return 1;
 }
 
 /* Carries out what the model asked for through the session tools. */
@@ -672,6 +806,9 @@ static void drain_api(struct app *app)
 				                          ev->text ? ev->text : "") != CGTP_OK)
 					cgtp_api_answer(app->api, 0);
 				break;
+			case CGTP_API_EV_SPEND:
+				features_spend_warning(app);
+				break;
 			case CGTP_API_EV_DONE:
 			case CGTP_API_EV_ERROR:
 				on_api_terminal(app, ev);
@@ -685,6 +822,140 @@ static void drain_api(struct app *app)
 /* ------------------------------------------------------------------ */
 /* Conversations and commands                                         */
 /* ------------------------------------------------------------------ */
+
+/* With --noclobber a stored chat is only ever copied. */
+static void detach(struct app *app, cgtp_conversation *conv)
+{
+	size_t i;
+
+	if (!app->noclobber || !conv)
+		return;
+	conv->id = 0;
+	for (i = 0; i < conv->count; i++)
+		conv->messages[i]->id = 0;
+}
+
+static cgtp_err add_copy(cgtp_conversation *conv, cgtp_role role, const char *text,
+                         const char *expanded, time_t when)
+{
+	cgtp_message *msg = cgtp_message_new(role, text, strlen(text), when);
+	cgtp_err err;
+
+	if (msg && expanded) {
+		msg->expanded = malloc(strlen(expanded) + 1);
+		if (msg->expanded)
+			strcpy(msg->expanded, expanded);
+	}
+	if (!msg || (expanded && !msg->expanded)) {
+		cgtp_message_free(msg);
+		return CGTP_ERR_NOMEM;
+	}
+	err = cgtp_conversation_add(conv, msg);
+	if (err != CGTP_OK)
+		cgtp_message_free(msg);
+	return err;
+}
+
+/* An empty chat titled after the open one, with its model and pins. */
+static cgtp_conversation *fork_of(struct app *app)
+{
+	cgtp_conversation *conv = cgtp_conversation_new(app->conv->model);
+	char title[256];
+
+	if (!conv)
+		return NULL;
+	snprintf(title, sizeof title, "%.200s (fork)", app->conv->title);
+	if (cgtp_conversation_set_title(conv, title) != CGTP_OK) {
+		cgtp_conversation_free(conv);
+		return NULL;
+	}
+	conv->title_set = 1;
+	return conv;
+}
+
+/* Saves `conv`, gives it the pins of the open chat and opens it. */
+static void adopt_fork(struct app *app, cgtp_conversation *conv)
+{
+	cgtp_pin *pins = NULL;
+	size_t npins = 0;
+	size_t i;
+
+	save_draft(app);
+	if (app->store && app->conv->id != 0 &&
+	    cgtp_storage_pin_list(app->store, app->conv->id, &pins, &npins) != CGTP_OK)
+		npins = 0;
+	cgtp_conversation_free(app->conv);
+	app->conv = conv;
+	persist(app);
+	for (i = 0; app->store && conv->id != 0 && i < npins; i++) {
+		if (!pins[i].project &&
+		    cgtp_storage_pin_set(app->store, conv->id, pins[i].name, pins[i].text,
+		                         pins[i].by_user) != CGTP_OK)
+			notice(app, "Warning: pin %s was not copied", pins[i].name);
+	}
+	cgtp_storage_free_pins(pins, npins);
+	enter_conversation(app);
+	refresh_list(app);
+}
+
+static void fork_whole(struct app *app)
+{
+	cgtp_conversation *conv = fork_of(app);
+	cgtp_err err = conv ? CGTP_OK : CGTP_ERR_NOMEM;
+	size_t i;
+
+	for (i = 0; err == CGTP_OK && i < app->conv->count; i++) {
+		const cgtp_message *m = app->conv->messages[i];
+
+		err = add_copy(conv, m->role, m->text, m->expanded, m->timestamp);
+	}
+	if (err == CGTP_OK && *app->conv->summary)
+		err = cgtp_conversation_set_summary(conv, app->conv->summary, app->conv->summary_upto);
+	if (err != CGTP_OK) {
+		cgtp_conversation_free(conv);
+		notice(app, "Error: could not fork: %s", cgtp_strerror(err));
+		return;
+	}
+	adopt_fork(app, conv);
+}
+
+static void fork_summary(struct app *app, const char *summary)
+{
+	static const char head[] = "Summary of an earlier conversation we continue here:\n\n";
+	cgtp_conversation *conv = fork_of(app);
+	char *text = malloc(sizeof head + strlen(summary));
+	cgtp_err err = conv && text ? CGTP_OK : CGTP_ERR_NOMEM;
+
+	if (err == CGTP_OK) {
+		sprintf(text, "%s%s", head, summary);
+		err = add_copy(conv, CGTP_ROLE_USER, text, NULL, time(NULL));
+	}
+	if (err == CGTP_OK)
+		err = add_copy(conv, CGTP_ROLE_ASSISTANT, "Understood. What next?", NULL, time(NULL));
+	free(text);
+	if (err != CGTP_OK) {
+		cgtp_conversation_free(conv);
+		notice(app, "Error: could not fork: %s", cgtp_strerror(err));
+		return;
+	}
+	adopt_fork(app, conv);
+}
+
+static void fork_command(struct app *app, const char *arg)
+{
+	if (app->conv->count == 0) {
+		notice(app, "%s", "There is nothing to fork yet.");
+	} else if (!*arg || strcmp(arg, "whole") == 0) {
+		fork_whole(app);
+	} else if (strncmp(arg, "summ", 4) == 0) {
+		app->forking = 1;
+		/* The whole chat, so an earlier summary is folded in too. */
+		if (!start_summary_upto(app, app->conv->count))
+			app->forking = 0;
+	} else {
+		notice(app, "%s", "Usage: /fork [summary]");
+	}
+}
 
 static cgtp_err new_conversation(struct app *app)
 {
@@ -719,6 +990,7 @@ static void open_conversation(struct app *app, int64_t id)
 		notice(app, "Error: could not open the conversation: %s", cgtp_storage_errmsg(app->store));
 		return;
 	}
+	detach(app, conv);
 	cgtp_conversation_free(app->conv);
 	app->conv = conv;
 	enter_conversation(app);
@@ -734,6 +1006,10 @@ static void delete_conversation(struct app *app, int64_t id)
 		return;
 	if (id == 0) {
 		notice(app, "This conversation has not been saved yet.");
+		return;
+	}
+	if (app->noclobber) {
+		notice(app, "%s", "--noclobber keeps stored chats: nothing was deleted.");
 		return;
 	}
 	err = cgtp_storage_delete(app->store, id);
@@ -834,7 +1110,7 @@ static void handle_command(struct app *app, const char *line)
 			notice(app, "Current model: %s", active_model(app));
 		} else if (app->cfg.policy_lock_model) {
 			notice(app, "The model is fixed by the policy of this installation.");
-		} else if (app->provider_iface->set_model(app->provider, arg) == CGTP_OK &&
+		} else if (app_select_model(app, arg) == CGTP_OK &&
 		           cgtp_conversation_set_model(app->conv, arg) == CGTP_OK) {
 			app->ide_model[0] = '\0';
 			app->ui->set_notice(app->tui, NULL);
@@ -854,6 +1130,10 @@ static void handle_command(struct app *app, const char *line)
 			notice(app, "Nothing to retry: the last reply is complete. Use /continue to extend it.");
 	} else if (strcmp(cmd, "/summarize") == 0 || strcmp(cmd, "/summarise") == 0) {
 		start_summary(app);
+	} else if (strcmp(cmd, "/fork") == 0) {
+		fork_command(app, arg);
+	} else if (strcmp(cmd, "/models") == 0) {
+		app_show_models(app);
 	} else if (strcmp(cmd, "/think") == 0) {
 		long budget = strcmp(arg, "off") == 0 ? 0 :
 		              strncmp(arg, "on", 2) == 0 ? (arg[2] ? strtol(arg + 3, NULL, 10) : 4096) : -1;
@@ -879,7 +1159,19 @@ static void handle_command(struct app *app, const char *line)
 	} else if (module_command(app, cmd + 1, arg)) {
 		/* handled by a tool module */
 	} else {
-		notice(app, "Unknown command '%s'. Type /help for the list of commands.", cmd);
+		/* A path or an error message may start with '/' too. */
+		const char *meant = features_suggest(cmd);
+		char question[256];
+
+		free(app->maybe_prompt);
+		app->maybe_prompt = malloc(strlen(line) + 1);
+		if (app->maybe_prompt)
+			strcpy(app->maybe_prompt, line);
+		snprintf(question, sizeof question,
+		         "Unknown command '%s'.%s%s%s Send it to the model as a message?", cmd,
+		         meant ? " Did you mean " : "", meant ? meant : "", meant ? "?" : "");
+		if (!app->maybe_prompt || app->ui->ask_yes_no(app->tui, question) != CGTP_OK)
+			notice(app, "Unknown command '%s'. Type /help for the list of commands.", cmd);
 	}
 }
 
@@ -943,14 +1235,102 @@ static void save_file(struct app *app, const char *path, const char *content, in
 	cgtp_buf_free(&out);
 }
 
-static void handle_submit(struct app *app, const char *text, const char *context)
+static const char *const shell_env[] = {
+	"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "LC_ALL",
+	"LC_CTYPE", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "SSH_AUTH_SOCK",
+	"EDITOR", "VISUAL", "PAGER", NULL
+};
+
+struct shell_job {
+	const char **argv;
+	int status;
+};
+
+static int run_shell(void *userdata)
 {
+	struct shell_job *job = userdata;
+	cgtp_spawn_options o = { 0 };
+
+	o.argv = job->argv;
+	o.env_keep = shell_env;
+	job->status = 127;
+	if (cgtp_proc_foreground(&o, &job->status) != CGTP_OK)
+		printf("cgtp: cannot start the shell\r\n");
+	return job->status;
+}
+
+/*
+ * "!command", as in gdb: the user's own command, never anything the model
+ * wrote. It gets a shell and no API keys.
+ */
+static void shell_command(struct app *app, const char *line)
+{
+	const char *command = line + strspn(line, " \t");
+	const char *own = getenv("SHELL");
+	const char *argv[4];
+	cgtp_buf output;
+	cgtp_buf shown;
+	char tail[48];
+	int status = 127;
 	cgtp_err err;
 
+	if (app->cfg.policy_restricted || app->cfg.policy_age) {
+		notice(app, "%s", "Shell commands are disabled by the policy of this installation.");
+		return;
+	}
+	if (!app->ui->run_foreground && strcmp(app->cfg.frontend, "x11") != 0) {
+		notice(app, "%s", "Shell commands need the terminal or X11 front end.");
+		return;
+	}
+	argv[0] = *command || !own || own[0] != '/' ? "/bin/sh" : own;
+	argv[1] = *command ? "-c" : NULL;
+	argv[2] = *command ? command : NULL;
+	argv[3] = NULL;
+	cgtp_buf_init(&output);
+	if (app->ui->run_foreground) {
+		struct shell_job job = { argv, 127 };
+
+		err = app->ui->run_foreground(app->tui, run_shell, &job);
+		status = job.status;
+	} else {
+		cgtp_spawn_options o = { 0 };
+		cgtp_run_result result;
+
+		o.argv = argv;
+		o.env_keep = shell_env;
+		o.merge_stderr = 1;
+		err = *command ? cgtp_proc_run(&o, "", 0, &output, 64 * 1024, 60000, NULL, NULL,
+		                               &result) : CGTP_ERR_UNSUPPORTED;
+		if (err == CGTP_OK)
+			status = result.exit_status;
+	}
+	if (err != CGTP_OK) {
+		notice(app, "The command could not be run: %s", cgtp_strerror(err));
+		cgtp_buf_free(&output);
+		return;
+	}
+	cgtp_buf_init(&shown);
+	snprintf(tail, sizeof tail, "\nexit status %d", status);
+	if (cgtp_buf_append_str(&shown, "```\n$ ") == CGTP_OK &&
+	    cgtp_buf_append_str(&shown, command) == CGTP_OK &&
+	    cgtp_buf_append_str(&shown, "\n") == CGTP_OK &&
+	    cgtp_buf_append(&shown, output.data ? output.data : "", output.len) == CGTP_OK &&
+	    cgtp_buf_append_str(&shown, "\n```") == CGTP_OK &&
+	    cgtp_buf_append_str(&shown, tail) == CGTP_OK)
+		info(app, shown.data);
+	cgtp_buf_free(&shown);
+	cgtp_buf_free(&output);
+}
+
+static void send_message(struct app *app, const char *text, const char *context);
+
+static void handle_submit(struct app *app, const char *text, const char *context)
+{
 	if (text[0] == '/' && text[1] != '\0' && text[1] != ' ') {
 		/* Commands that only look, or stop things, work mid reply. */
 		static const char *const live[] = { "/cost", "/stats", "/find", "/noh", "/help",
-		                                    "/fleet status", "/fleet stop" };
+		                                    "/fleet status", "/fleet stop", "/debug last",
+		                                    "/agents" };
 		size_t i;
 		int allowed = !app->awaiting;
 
@@ -960,13 +1340,40 @@ static void handle_submit(struct app *app, const char *text, const char *context
 			allowed |= strncmp(text, live[i], n) == 0 && (text[n] == '\0' || text[n] == ' ');
 		}
 		if (!allowed)
-			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
+			notice(app, "%s", T("Wait for the reply to finish, or press Ctrl+C to stop it."));
 		else
 			handle_command(app, text);
 		return;
 	}
+	if (text[0] == '!' && !strchr(text, '\n') && text[1] != '[') {
+		if (app->awaiting)
+			notice(app, "%s", T("Wait for the reply to finish, or press Ctrl+C to stop it."));
+		else
+			shell_command(app, text + 1);
+		return;
+	}
+	send_message(app, text, context);
+}
+
+/* The answer to "is that a message?"; on no, the line is given back. */
+static void answer_unknown(struct app *app, int yes)
+{
+	char *line = app->maybe_prompt;
+
+	app->maybe_prompt = NULL;
+	if (line && yes)
+		send_message(app, line, NULL);
+	else if (line)
+		(void)app->ui->set_draft(app->tui, line);
+	free(line);
+}
+
+static void send_message(struct app *app, const char *text, const char *context)
+{
+	cgtp_err err;
+
 	if (app->awaiting) {
-		notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
+		notice(app, "%s", T("Wait for the reply to finish, or press Ctrl+C to stop it."));
 		return;
 	}
 	app->nconfirm = 0;
@@ -996,19 +1403,25 @@ static void handle_submit(struct app *app, const char *text, const char *context
 
 static void handle_event(struct app *app, const cgtp_ui_event *ev)
 {
+	if (ev->type == CGTP_UI_EV_SUBMIT || ev->type == CGTP_UI_EV_APPROVAL ||
+	    ev->type == CGTP_UI_EV_ANSWER)
+		features_attended(app);
 	switch (ev->type) {
 	case CGTP_UI_EV_SUBMIT:
 		handle_submit(app, ev->text, ev->context);
 		break;
 	case CGTP_UI_EV_EDIT_BLOCK:
 		if (app->awaiting)
-			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
+			notice(app, "%s", T("Wait for the reply to finish, or press Ctrl+C to stop it."));
 		else
 			edit_block(app, ev);
 		break;
 	case CGTP_UI_EV_APPROVAL:
 		if (!fleet_approval(app, ev->id != 0))
 			cgtp_api_answer(app->api, ev->id != 0);
+		break;
+	case CGTP_UI_EV_ANSWER:
+		answer_unknown(app, ev->id != 0);
 		break;
 	case CGTP_UI_EV_PASTE:
 		features_paste(app, ev->text);
@@ -1030,6 +1443,7 @@ static void handle_event(struct app *app, const cgtp_ui_event *ev)
 		save_file(app, ev->text, ev->context, ev->id != 0);
 		break;
 	case CGTP_UI_EV_CANCEL:
+		helpers_stop(app);
 		if (app->fleet)
 			fleet_command(app, "stop");
 		else if (app->awaiting)
@@ -1041,19 +1455,19 @@ static void handle_event(struct app *app, const cgtp_ui_event *ev)
 		break;
 	case CGTP_UI_EV_NEW:
 		if (app->awaiting)
-			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
+			notice(app, "%s", T("Wait for the reply to finish, or press Ctrl+C to stop it."));
 		else if (new_conversation(app) != CGTP_OK)
 			notice(app, "Error: could not create a conversation");
 		break;
 	case CGTP_UI_EV_SWITCH:
 		if (app->awaiting)
-			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
+			notice(app, "%s", T("Wait for the reply to finish, or press Ctrl+C to stop it."));
 		else
 			open_conversation(app, ev->id);
 		break;
 	case CGTP_UI_EV_DELETE:
 		if (app->awaiting)
-			notice(app, "%s", T("Wait for the reply to finish, or press Esc to stop it."));
+			notice(app, "%s", T("Wait for the reply to finish, or press Ctrl+C to stop it."));
 		else
 			delete_conversation(app, ev->id);
 		break;
@@ -1087,54 +1501,39 @@ static void wait_for_request(struct app *app)
 	}
 }
 
-static void provider_config(const struct app *app, const char *model, cgtp_provider_config *pc)
-{
-	pc->api_key = app->cfg.api_key;
-	pc->model = model;
-	pc->max_tokens = app->cfg.max_tokens;
-	pc->system_prompt = app->cfg.system_prompt;
-	pc->base_url = app->cfg.base_url;
-	pc->streaming = app->cfg.streaming;
-	pc->thinking_budget = app->cfg.thinking_budget < app->cfg.max_tokens ?
-	                      app->cfg.thinking_budget : 0;
-}
-
+/* An extra instance of the current provider, for work on the side. */
 cgtp_provider *app_new_provider(struct app *app, const char *model)
 {
 	cgtp_provider_config pc;
 	cgtp_provider *p = NULL;
+	char name[32];
+	char reason[512];
+	const char *bare = app_split_model(app, model, name, sizeof name);
+	struct provider_slot *slot = app_provider_slot(app, name, reason, sizeof reason);
 
-	provider_config(app, model, &pc);
-	return app->provider_iface->create(&pc, &p) == CGTP_OK ? p : NULL;
+	if (!slot || slot->iface != app->provider_iface)
+		return NULL;
+	app_provider_config(app, name, bare, &pc);
+	if (slot->iface->create(&pc, &p) != CGTP_OK)
+		return NULL;
+	debug_apply(app, slot->iface, p);
+	return p;
 }
 
 static int open_provider(struct app *app)
 {
-	cgtp_provider_config pc;
-	char name[64];
-	cgtp_err err;
+	char reason[512];
+	struct provider_slot *slot = app_provider_slot(app, app->cfg.provider, reason,
+	                                               sizeof reason);
 
-	snprintf(name, sizeof name, "provider_%s", app->cfg.provider);
-	err = cgtp_loader_open(app->loader, name, CGTP_MODULE_PROVIDER, CGTP_PROVIDER_IFACE_VERSION,
-	                       &app->provider_module);
-	if (err != CGTP_OK) {
-		fprintf(stderr, "cgtp: cannot load provider '%s': %s\n  search path: %s\n", app->cfg.provider,
-		        cgtp_loader_last_error(app->loader), cgtp_loader_search_path(app->loader));
+	if (!slot) {
+		fprintf(stderr, "cgtp: %s\n  search path: %s\n", reason,
+		        cgtp_loader_search_path(app->loader));
 		return -1;
 	}
-	app->provider_iface = cgtp_module_iface(app->provider_module);
-	provider_config(app, app->cfg.model, &pc);
-	err = app->provider_iface->create(&pc, &app->provider);
-	if (err != CGTP_OK) {
-		fprintf(stderr, "cgtp: cannot initialise provider: %s\n",
-		        err == CGTP_ERR_AUTH ? "the API key contains invalid characters" : cgtp_strerror(err));
-		return -1;
-	}
-	err = cgtp_api_new(app->provider_iface, app->provider, &app->api);
-	if (err != CGTP_OK) {
-		fprintf(stderr, "cgtp: cannot start the request worker: %s\n", cgtp_strerror(err));
-		return -1;
-	}
+	app->provider_iface = slot->iface;
+	app->provider = slot->provider;
+	app->api = slot->api;
 	return 0;
 }
 
@@ -1375,6 +1774,10 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 			printf("cgtp %s\n", CGTP_VERSION);
 			return 0;
 		}
+		if (strcmp(argv[i], "--noclobber") == 0) {
+			app.noclobber = 1;
+			continue;
+		}
 		if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
 			config_path = argv[++i];
 			continue;
@@ -1406,7 +1809,9 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		goto out;
 	}
 
-	if (features_init(&app, errbuf, sizeof errbuf) != 0) {
+	app.config_path = config_path;
+	if (features_init(&app, errbuf, sizeof errbuf) != 0 ||
+	    debug_init(&app, errbuf, sizeof errbuf) != 0) {
 		fprintf(stderr, "cgtp: configuration error: %s\n", errbuf);
 		goto out;
 	}
@@ -1416,6 +1821,10 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 	err = open_tools(&app);
 	if (err != CGTP_OK) {
 		fprintf(stderr, "cgtp: cannot set up tools: %s\n", cgtp_strerror(err));
+		goto out;
+	}
+	if (app.tools && grant_init(&app) != CGTP_OK) {
+		fprintf(stderr, "cgtp: cannot set up %% files\n");
 		goto out;
 	}
 	/* Added before the modules, so none of them can take these names. */
@@ -1433,6 +1842,11 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 			app.duck = app_new_provider(&app, cgtp_config_extra(&app.cfg, "pins.duck_model"));
 			cgtp_session_set_duck(app.session, app.duck);
 		}
+	}
+	/* The agents load their providers once the tools exist. */
+	if (helpers_init(&app) != CGTP_OK) {
+		fprintf(stderr, "cgtp: cannot set up sub-agents\n");
+		goto out;
 	}
 	if (open_toolsets(&app) != 0)
 		goto out;
@@ -1452,6 +1866,7 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 	options.x11_clipboard = open_clipboard_module(&app);
 	options.mouse = app.cfg.mouse;
 	options.web_port = app.cfg.web_port;
+	options.selection = app.cfg.selection;
 	err = app.ui->open(&options, &app.tui);
 	if (err != CGTP_OK) {
 		fprintf(stderr, "cgtp: cannot start the terminal UI: %s\n", cgtp_strerror(err));
@@ -1479,6 +1894,8 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 			app.store = NULL;
 		}
 	}
+	detach(&app, app.conv);
+	restore_catalog(&app);
 	if (!app.conv)
 		app.conv = cgtp_conversation_new(app.cfg.model);
 	if (!app.conv) {
@@ -1487,6 +1904,7 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		fprintf(stderr, "cgtp: out of memory\n");
 		goto out;
 	}
+	features_ui_setup(&app);
 	enter_conversation(&app);
 	refresh_list(&app);
 	if (!app.store)
@@ -1501,6 +1919,7 @@ static int app_run(cgtp_loader *loader, int argc, char **argv)
 		drain_session(&app);
 		drain_api(&app);
 		(void)fleet_poll(&app);
+		helpers_poll(&app);
 		if (app.summary_wanted && !app.awaiting) {
 			app.summary_wanted = 0;
 			start_summary(&app);
@@ -1517,17 +1936,22 @@ out:
 	if (app.tui)
 		app.ui->close(app.tui);
 	fleet_free(&app);
-	cgtp_api_free(app.api);
+	app_providers_free(&app);
+	helpers_free(&app);
 	cgtp_tools_free(app.tools);
+	grant_free(&app);
 	cgtp_session_free(app.session);
 	cgtp_buf_free(&app.summary_text);
 	close_toolsets(&app);
 	features_free(&app);
+	debug_free(&app);
 	free(app.context);
 	if (app.duck)
 		app.provider_iface->destroy(app.duck);
-	if (app.provider)
-		app.provider_iface->destroy(app.provider);
+	app_providers_destroy(&app);
+	free(app.prompt);
+	free(app.maybe_prompt);
+	free(app.known_models);
 	cgtp_message_free(app.pending);
 	cgtp_conversation_free(app.conv);
 	cgtp_storage_close(app.store);

@@ -47,6 +47,7 @@ struct cb_ctx {
 	/* The last tool call, to stop a model that repeats itself. */
 	char *last_call;
 	int repeats;
+	int wrote; /* text arrived since the last tool turn */
 };
 
 static void job_free(struct job *job)
@@ -121,6 +122,7 @@ static void on_text(void *userdata, const char *text, size_t len)
 	struct cb_ctx *ctx = userdata;
 	cgtp_err err = post_event(ctx->api, CGTP_API_EV_TEXT, ctx->generation, text, len, NULL);
 
+	ctx->wrote = 1;
 	if (err != CGTP_OK && ctx->failure == CGTP_OK)
 		ctx->failure = err;
 }
@@ -364,21 +366,26 @@ static cgtp_err run_tools(struct cb_ctx *ctx, struct job *job)
 }
 
 /* The reason to stop before another request, or NULL. */
-static const char *limit_reached(const struct job *job, const cgtp_provider_result *total,
-                                 int turn, time_t start)
+static double spent_so_far(const struct job *job, const cgtp_provider_result *total)
 {
 	cgtp_tokens used;
 
-	if (turn >= job->limits.tool_rounds)
-		return "Stopped: too many tool calls in one reply";
-	if (job->limits.seconds > 0 && difftime(time(NULL), start) >= job->limits.seconds)
-		return "Stopped: the time limit for one reply was reached";
 	used.input = total->input_tokens;
 	used.output = total->output_tokens;
 	used.cache_read = total->cache_read_tokens;
 	used.cache_write = total->cache_write_tokens;
-	if (job->limits.money > 0 &&
-	    cgtp_price_cost(&job->limits.price, &used) >= job->limits.money)
+	return cgtp_price_cost(&job->limits.price, &used);
+}
+
+/* The reason to stop before another request, or NULL. */
+static const char *limit_reached(const struct job *job, const cgtp_provider_result *total,
+                                 int turn, time_t start)
+{
+	if (turn >= job->limits.tool_rounds)
+		return "Stopped: too many tool calls in one reply";
+	if (job->limits.seconds > 0 && difftime(time(NULL), start) >= job->limits.seconds)
+		return "Stopped: the time limit for one reply was reached";
+	if (job->limits.money > 0 && spent_so_far(job, total) >= job->limits.money)
 		return "Stopped: the spending limit was reached (see /cost)";
 	return NULL;
 }
@@ -392,6 +399,7 @@ static void run_job(cgtp_api *api, struct job *job)
 	struct cb_ctx ctx;
 	cgtp_err err;
 	time_t start = time(NULL);
+	int warned = 0;
 	int turn;
 
 	request.messages = job->messages;
@@ -405,6 +413,7 @@ static void run_job(cgtp_api *api, struct job *job)
 	ctx.turn = NULL;
 	ctx.last_call = NULL;
 	ctx.repeats = 0;
+	ctx.wrote = 0;
 	callbacks.userdata = &ctx;
 	callbacks.on_text = on_text;
 	callbacks.on_notice = on_notice;
@@ -436,6 +445,10 @@ static void run_job(cgtp_api *api, struct job *job)
 		total.output_tokens += result.output_tokens;
 		total.cache_read_tokens += result.cache_read_tokens;
 		total.cache_write_tokens += result.cache_write_tokens;
+		if (!warned && job->limits.warn > 0 && spent_so_far(job, &total) >= job->limits.warn) {
+			warned = 1;
+			(void)post_event(api, CGTP_API_EV_SPEND, job->generation, NULL, 0, NULL);
+		}
 		if (err != CGTP_OK || !ctx.turn)
 			break;
 		stop = limit_reached(job, &total, turn, start);
@@ -451,7 +464,11 @@ static void run_job(cgtp_api *api, struct job *job)
 		}
 		request.messages = job->messages;
 		request.count = job->count;
-		on_text(&ctx, "\n\n", 2);
+		/* A turn of thinking and tools alone must not open the reply with blank lines. */
+		if (ctx.wrote) {
+			on_text(&ctx, "\n\n", 2);
+			ctx.wrote = 0;
+		}
 	}
 	free(ctx.turn);
 	free(ctx.last_call);

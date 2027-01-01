@@ -80,8 +80,11 @@ install directory.
 ## Usage
 
 ```
-cgtp [--config FILE] [--help] [--version]
+cgtp [--config FILE] [--noclobber] [--help] [--version]
 ```
+
+`--noclobber` never writes to or deletes a stored chat: what you continue is
+saved as a new one.
 
 ### Keys
 
@@ -90,7 +93,10 @@ cgtp [--config FILE] [--help] [--version]
 | Enter | send the message |
 | Alt+Enter, Ctrl+J | new line (pasted text keeps its line breaks) |
 | Ctrl+C | stop the running reply, otherwise quit |
-| Esc | stop the running reply, otherwise select blocks (normal mode) |
+| Esc | select blocks (normal mode); it does not stop a reply while you are in the prompt |
+| F1 (also `?` in normal mode) | help window: keys and commands, type to filter, Enter puts a command in the prompt |
+| Home / End, Ctrl+Home / Ctrl+End | top / bottom of the chat (plain Home and End when the prompt is empty) |
+| Ctrl+Up / Ctrl+Down | previous / next message |
 | Ctrl+N | new conversation |
 | Ctrl+B | show/focus the conversation panel (again: hide it) |
 | Ctrl+L | redraw the screen |
@@ -102,6 +108,39 @@ cgtp [--config FILE] [--help] [--version]
 Shift+Enter is not distinguishable from Enter in most terminals, so Alt+Enter
 and Ctrl+J insert newlines instead.
 
+Editing the prompt and finding commands:
+
+| Key | Action |
+| --- | --- |
+| Ctrl+Left / Right | jump by word |
+| Ctrl+Backspace (or Alt+Backspace), Ctrl+Delete | delete a word left / right |
+| Shift+arrows, Ctrl+Shift+arrows | select; typing replaces the selection |
+| Ctrl+C or Ctrl+Insert, Ctrl+X | copy, cut the selection |
+| Ctrl+G | clear the prompt (Ctrl+_ brings it back) |
+| Up / Down on the first / last line | prompt history |
+| Tab | complete a command or its argument |
+| Ctrl+P | command palette with suggestions |
+| Alt+Esc | fullscreen (xterm needs `allowWindowOps`) |
+
+In the copy view, drag with the mouse or select with `v` / `V` and press `y`
+to append ranges to the clipboard (`z` forgets them). `i a o O x D dd cc u`
+edit the snippet, `s` or `:w FILE` saves it, `:wp FILE` saves the collected
+ranges. `selection=primary|clipboard|both` chooses where copies go.
+
+A line starting with `/` that is no command (a path, an error message) is
+not lost: cgtp asks whether to send it as a message.
+
+A pasted Enter is a new line, not a send: besides bracketed paste, an Enter
+that arrives faster than typing is treated as part of a paste.
+
+### Shell commands
+
+As in gdb, `!command` runs a command in your shell with the terminal handed
+over to it (`!` alone opens a shell); the chat records the command and its
+exit status, and the model does not see it. API keys are not passed on. It
+is off with an age rating or `policy.mode=restricted`, and in the web front
+end. The X11 front end shows the output and cannot run interactive programs.
+
 Normal mode (after Esc) works on blocks: a block is a paragraph, a list or
 a fenced code block. Keys are vim-inspired:
 
@@ -110,6 +149,7 @@ a fenced code block. Keys are vim-inspired:
 | `j` / `k`, arrows | next / previous block (tall blocks scroll first) |
 | `g` / `G` | first / last block |
 | `Space` or `v` | pin or unpin the block (pinned blocks are marked with a dot) |
+| `V`, Shift+Up/Down, mouse drag | select several blocks; then `y` copies, `d` (or `dd`) deletes, Esc cancels |
 | `Enter` | show the block, or all pinned blocks, in a clean window for copying |
 | `y` | copy the block (pinned blocks if any; code without its fences) |
 | `e` | edit the block in the input area: Enter saves, Esc cancels |
@@ -151,6 +191,38 @@ request gets large.
 `thinking_budget=N` (or `/think on [N]`, `/think off`) turns on extended
 thinking; it appears as a dim "Thinking" block. If the model or account
 rejects it, cgtp switches it off, says so, and sends the message anyway.
+Thinking blocks, redacted ones included, are returned unchanged with their
+signatures between tool rounds; stored chats keep only the text, so they
+stay valid when the model, prompt or tools change.
+
+`/fork` continues in a copy of the chat, `/fork summary` in a new chat that
+starts from a summary. Past about `compact.tokens` (default 100000, 0 turns
+it off) older messages are summarised before the next request by
+`models.compact`, else the cheapest priced model of `models.list` whose
+provider has a key.
+
+### Several providers and the built-in instructions
+
+Name a model `provider:model` (`/model openai:llama3.2`) to use another
+provider module; give it `provider.openai.base_url` and
+`provider.openai.api_key` (or `OPENAI_API_KEY`). `/models` lists the
+configured and the server's models.
+
+Every request carries short rules on safety, coding, preferring tools over
+shells and searching for current facts; past `prompt.preferred_tokens`
+(default 50000) it asks the model to search only when needed.
+`prompt.guidance=false` leaves them out.
+
+### Agents and rubber duck
+
+The model can hand work to named helpers that run in the background, each
+with its own model and history and no tools. It can check, wait for, steer,
+restart and stop them; so can you with `/agents`. `/rubber-duck question`
+(and the model's `rubber_duck` tool) asks a different model for a critique.
+Claude never reviews Claude, so set `duck.model` or `models.list` to
+something else. Settings: `agents.enabled`, `agents.max`, `agents.max_turns`,
+`agents.model`, `agents.token_budget`. Agents are off with an age rating or
+restricted mode, and their cost is counted.
 
 With a provider that supports tools, the model also gets a few session
 tools (`session_tools=false` removes them):
@@ -200,11 +272,19 @@ things that look like secrets (`.env`, keys, `.ssh`, `.git`). A large paste
 becomes `@paste:N.txt` and is sent in full. `\@` writes a plain `@`. In X11
 you can drop files on the window. Disabled by `policy.mode=restricted`.
 
+`%path` also sends the file and lets the model rewrite (or create) it for
+that message, inside the current folder, each change approved as a diff:
+`fix the bug in %merge.c, read @README.md and write the notes to %NOTES.md`.
+
 ### Cost and runaway limits
 
 Set `price.<model>=INPUT:OUTPUT` to see approximate money, and `budget.*` to
 stop: per reply, chat and day, plus tool rounds and seconds per reply. The
 same tool call repeated three times is refused. Money limits need a price.
+
+If more than 100 (in your price currency) is spent without any input from
+you, cgtp warns loudly; it does not stop. `enterprise=true` turns the
+warning off.
 
 ### Pins
 
@@ -237,6 +317,17 @@ prerequisites (setup, compile, test; `ide.after.NODE=` adds yours). In IDE
 mode `/set` stores `model`, `thinking_budget` and `budget.*` in
 `.cgtp-ide.db`; project limits can only tighten yours, and policy wins.
 
+`/ide` also loads two more tool sets:
+
+- file and text tools modelled on coreutils and moreutils (list, tree, find,
+  stat, partial reads, hashes, PCRE2 search, sort, cut, wc, diff, comm, and
+  approved replace, rewrite, mkdir, copy, move, delete and chmod), confined
+  to the project, without recursive delete or shell (`coreutils.timeout`);
+- clangd: diagnostics, definitions, references, hover and symbols, using
+  `compile_commands.json` from `builddir/` or `build/` (`lsp.clangd`,
+  `lsp.timeout`). **clangd runs on the host, not in the build container**,
+  and follows includes that point outside the project.
+
 ### /fleet
 
 In IDE mode, `/fleet goal` asks a coordinator for tasks with exclusive write
@@ -246,6 +337,17 @@ read project files and write only inside their scope, without further
 questions; they run nothing and start no agents. The report shows each
 worker's changes as diffs. Disabled by any policy
 restriction.
+
+### /debug
+
+Without `policy.age_rating` and restricted mode you can see and adjust what
+is sent. `/debug last` shows the last request and response (keys are
+redacted), `/debug header NAME VALUE` and `/debug body FIELD JSON` add or
+replace a header or top level field, `/debug unset header|body NAME` removes
+one. After an API error a fix is suggested when one is known (`/debug fix`);
+`/debug save` appends the working overrides to the config file as
+`debug.header.*` and `debug.body.*`. Credentials cannot be set this way, nor
+can `model`, `system`, `messages`, `stream` or server side tools.
 
 ### Web front end
 
@@ -392,6 +494,24 @@ exec bwrap --unshare-all --die-with-parent --new-session \
   /usr/bin/python3
 ```
 
+### Fetch, remote targets and GDB
+
+`tool_modules=fetch` adds `web_fetch`: public http(s) pages as text, with
+private and local addresses refused (`fetch.allow_hosts`, `fetch.timeout`,
+`fetch.max_bytes`).
+
+`tool_modules=remote` reaches boards you register, by name only:
+`remote.host.NAME=user@addr[:port]` (ssh, strict host keys),
+`remote.telnet_host.NAME=addr[:port]`, `remote.service.NAME=PROGRAM ARGS`
+(run with `start|stop|status|send`) and `remote.lookup.NAME=NETBIOSNAME`
+(needs `remote.nmblookup`). Every call that runs a program asks first.
+`/remote` shows the registry.
+
+`tool_modules=gdb` inspects programs and cores below `gdb.root` and debugs
+remote targets (`gdb.target.NAME=host:port` or a serial device). Nothing is
+executed on this machine apart from GDB itself; connecting and resuming ask
+first, and expressions may not call or assign.
+
 ### Tool modules
 
 Optional modules add more tools: `tool_modules=gpio,console,git,ml`, each
@@ -426,6 +546,13 @@ Hooks, fsmonitor, external diff and pagers are disabled.
 **ml**: `ml_linear_fit` (ridge regression) and `ml_q_learning`, which
 runs an environment program in your sandbox and learns from the model it
 prints (`start S`, `T s a p s2 r done`).
+
+**doldoc**: TempleOS DolDoc documents below `doldoc.root`: `doldoc_read`,
+`doldoc_view` (a rendered 640x480 picture) and `doldoc_write` (approved as a
+diff; documents holding pictures are not replaced). `/doldoc FILE` shows the
+source, `/doldoc png FILE OUT.png` renders it. It is built when `doldoc.h`
+and `libdoldoc.so.1.0.0` (GPL-3.0-or-later, not shipped here) are in the
+source root or in `-Ddoldoc_dir=`.
 
 ## Architecture
 

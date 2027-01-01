@@ -538,6 +538,7 @@ int fleet_poll(struct app *app)
 			}
 			case CGTP_API_EV_NOTICE:
 			case CGTP_API_EV_THINKING:
+			case CGTP_API_EV_SPEND:
 				break;
 			}
 			cgtp_api_event_free(ev);

@@ -6,6 +6,7 @@
  * as the terminal UI. Unicode goes through Athena's international mode, so
  * a UTF-8 locale and iso10646 fonts are needed.
  */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,8 @@
 #include <X11/Xaw/Text.h>
 #include <X11/Xaw/TextSrc.h>
 
+#include "editor.h"
+#include "i18n.h"
 #include "json.h"
 #include "match.h"
 #include "tui.h"
@@ -32,6 +35,7 @@
 
 #define XDND_VERSION 5
 #define DROP_LIMIT (64 * 1024)
+#define ROBOT 16
 
 struct message {
 	cgtp_ui_role role;
@@ -67,8 +71,16 @@ struct cgtp_tui {
 	int64_t active;
 	char *notice;
 	char *approval; /* text under review, NULL when none */
+	char *question; /* yes or no, NULL when none */
 	char *event_text;
-	char *clip;
+	char *clip;    /* CLIPBOARD */
+	char *primary; /* PRIMARY */
+	unsigned targets;
+	cgtp_editor history;
+	char *cleared; /* prompt removed by Ctrl+G */
+	Widget paned, agent_box, *agents;
+	Pixmap *robots;
+	size_t nagents;
 	int dirty;
 	int timed_out;
 	int confirm_delete;
@@ -236,6 +248,11 @@ static void render(cgtp_tui *tui)
 		cgtp_buf_append_str(&all, tui->notice);
 		cgtp_buf_append_str(&all, " ***\n");
 	}
+	if (tui->question) {
+		cgtp_buf_append_str(&all, "\n*** ");
+		cgtp_buf_append_str(&all, tui->question);
+		cgtp_buf_append_str(&all, " ***\n");
+	}
 	if (tui->locked)
 		tui->kept = XawTextGetInsertionPoint(tui->transcript);
 	set_text(tui->transcript, all.data ? all.data : "", all.len);
@@ -266,12 +283,13 @@ static void submit(cgtp_tui *tui)
 {
 	const char *s = input_string(tui);
 
-	if (tui->approval || s[strspn(s, " \t\n")] == '\0')
+	if (tui->approval || tui->question || s[strspn(s, " \t\n")] == '\0')
 		return;
 	free(tui->event_text);
 	tui->event_text = dup_string(s);
 	if (!tui->event_text)
 		return;
+	(void)cgtp_editor_history_add(&tui->history, tui->event_text);
 	XtVaSetValues(tui->input, XtNstring, "", NULL);
 	request(tui, CGTP_UI_EV_SUBMIT, 0);
 }
@@ -296,12 +314,12 @@ static Boolean give_selection(Widget w, Atom *selection, Atom *target, Atom *typ
                               unsigned long *length, int *format)
 {
 	Atom utf8 = XInternAtom(XtDisplay(w), "UTF8_STRING", False);
+	const char *text = *selection == XA_PRIMARY ? instance->primary : instance->clip;
 	char *copy;
 
-	(void)selection;
-	if (!instance->clip || (*target != utf8 && *target != XA_STRING))
+	if (!text || (*target != utf8 && *target != XA_STRING))
 		return False;
-	copy = XtNewString(instance->clip);
+	copy = XtNewString(text);
 	*type = *target;
 	*value = copy;
 	*length = strlen(copy);
@@ -311,10 +329,17 @@ static Boolean give_selection(Widget w, Atom *selection, Atom *target, Atom *typ
 
 static void own_clipboard(cgtp_tui *tui, const char *text)
 {
-	free(tui->clip);
-	tui->clip = dup_string(text);
-	XtOwnSelection(tui->shell, XInternAtom(tui->display, "CLIPBOARD", False), CurrentTime,
-	               give_selection, NULL, NULL);
+	if (tui->targets & CGTP_SEL_CLIPBOARD) {
+		free(tui->clip);
+		tui->clip = dup_string(text);
+		XtOwnSelection(tui->shell, XInternAtom(tui->display, "CLIPBOARD", False), CurrentTime,
+		               give_selection, NULL, NULL);
+	}
+	if (tui->targets & CGTP_SEL_PRIMARY) {
+		free(tui->primary);
+		tui->primary = dup_string(text);
+		XtOwnSelection(tui->shell, XA_PRIMARY, CurrentTime, give_selection, NULL, NULL);
+	}
 }
 
 static void copy_reply(cgtp_tui *tui)
@@ -346,6 +371,7 @@ static const struct {
 	{ "Prompt", "Copy prompt", NULL },
 	{ "Prompt", "Copy and clear", NULL },
 	{ "Prompt", "Clear", NULL },
+	{ "Prompt", "Copy target", NULL },
 	{ "Money", "Cost...", "/cost" },
 	{ "Money", "Budget...", "/budget" },
 	{ "Money", "Activity...", "/stats" },
@@ -358,6 +384,32 @@ static const struct {
 
 #define MENU_ENTRIES (sizeof menu_entries / sizeof menu_entries[0])
 
+static void clear_prompt(cgtp_tui *tui)
+{
+	if (!*input_string(tui))
+		return;
+	free(tui->cleared);
+	tui->cleared = dup_string(input_string(tui));
+	if (!tui->cleared)
+		return;
+	XtVaSetValues(tui->input, XtNstring, "", NULL);
+	XtVaSetValues(tui->status, XtNlabel, T("Prompt cleared, Ctrl+_ restores it"), NULL);
+}
+
+/* Cycles both, primary, clipboard. */
+static void cycle_targets(cgtp_tui *tui)
+{
+	char label[96];
+
+	tui->targets = tui->targets == CGTP_SEL_PRIMARY ? CGTP_SEL_CLIPBOARD :
+	               tui->targets == CGTP_SEL_CLIPBOARD ? CGTP_SEL_CLIPBOARD | CGTP_SEL_PRIMARY :
+	               CGTP_SEL_PRIMARY;
+	snprintf(label, sizeof label, T("Copying to: %s"),
+	         tui->targets == CGTP_SEL_PRIMARY ? "primary" :
+	         tui->targets == CGTP_SEL_CLIPBOARD ? "clipboard" : "both");
+	XtVaSetValues(tui->status, XtNlabel, label, NULL);
+}
+
 static void menu_chosen(Widget w, XtPointer client, XtPointer call)
 {
 	cgtp_tui *tui = instance;
@@ -369,10 +421,14 @@ static void menu_chosen(Widget w, XtPointer client, XtPointer call)
 		send_command(tui, menu_entries[i].command);
 		return;
 	}
+	if (i == 3) {
+		cycle_targets(tui);
+		return;
+	}
 	if (i < 2 && *input_string(tui))
 		own_clipboard(tui, input_string(tui));
 	if (i > 0)
-		XtVaSetValues(tui->input, XtNstring, "", NULL);
+		clear_prompt(tui);
 }
 
 static void create_menus(cgtp_tui *tui, Widget box)
@@ -505,6 +561,28 @@ static void drag_event(Widget w, XtPointer client, XEvent *e, Boolean *go_on)
 	}
 }
 
+static void enable(cgtp_tui *tui, enum button b, int on);
+
+/* Run and Deny double as Yes and No while a question is open. */
+static void answer_buttons(cgtp_tui *tui)
+{
+	int asking = !tui->approval && tui->question;
+
+	XtVaSetValues(tui->buttons[B_RUN], XtNlabel, asking ? T("Yes") : button_names[B_RUN], NULL);
+	XtVaSetValues(tui->buttons[B_DENY], XtNlabel, asking ? T("No") : button_names[B_DENY], NULL);
+	enable(tui, B_RUN, tui->approval || tui->question);
+	enable(tui, B_DENY, tui->approval || tui->question);
+}
+
+static void answer(cgtp_tui *tui, int yes)
+{
+	free(tui->question);
+	tui->question = NULL;
+	answer_buttons(tui);
+	tui->dirty = 1;
+	request(tui, CGTP_UI_EV_ANSWER, yes);
+}
+
 static void pressed(Widget w, XtPointer client, XtPointer call)
 {
 	cgtp_tui *tui = instance;
@@ -533,6 +611,8 @@ static void pressed(Widget w, XtPointer client, XtPointer call)
 	case B_DENY:
 		if (tui->approval)
 			request(tui, CGTP_UI_EV_APPROVAL, b == B_RUN);
+		else if (tui->question)
+			answer(tui, b == B_RUN);
 		break;
 	case B_QUIT: request(tui, CGTP_UI_EV_QUIT, 0); break;
 	case B_PICTURES: {
@@ -569,7 +649,93 @@ static void cancel_action(Widget w, XEvent *e, String *params, Cardinal *n)
 	(void)e;
 	(void)params;
 	(void)n;
-	request(instance, instance->approval ? CGTP_UI_EV_APPROVAL : CGTP_UI_EV_CANCEL, 0);
+	if (!instance->approval && instance->question) {
+		answer(instance, 0);
+		return;
+	}
+	/* Escape answers a question or refuses a request; only the Stop button
+	 * ends a reply, so a habitual Escape in the prompt cannot lose it. */
+	if (instance->approval)
+		request(instance, CGTP_UI_EV_APPROVAL, 0);
+}
+
+static void help_action(Widget w, XEvent *e, String *params, Cardinal *n)
+{
+	(void)w;
+	(void)e;
+	(void)params;
+	(void)n;
+	send_command(instance, "/help");
+}
+
+static void clear_action(Widget w, XEvent *e, String *params, Cardinal *n)
+{
+	(void)w;
+	(void)e;
+	(void)params;
+	(void)n;
+	clear_prompt(instance);
+}
+
+static void restore_action(Widget w, XEvent *e, String *params, Cardinal *n)
+{
+	(void)w;
+	(void)e;
+	(void)params;
+	(void)n;
+	if (instance->cleared)
+		set_text(instance->input, instance->cleared, strlen(instance->cleared));
+}
+
+/* Up on the first line and Down on the last one walk the history. */
+static void history_action(Widget w, XEvent *e, String *params, Cardinal *n)
+{
+	cgtp_tui *tui = instance;
+	int up = *n && strcmp(params[0], "up") == 0;
+	const char *text = input_string(tui);
+	XawTextPosition cursor = XawTextGetInsertionPoint(w);
+	XawTextPosition at = 0;
+	int edge = 1;
+	const char *p;
+
+	for (p = text; *p; p++) {
+		if (((unsigned char)*p & 0xC0) == 0x80)
+			continue;
+		if (*p == '\n' && (up ? at < cursor : at >= cursor))
+			edge = 0;
+		at++;
+	}
+	if (!edge) {
+		XtCallActionProc(w, up ? "previous-line" : "next-line", e, NULL, 0);
+		return;
+	}
+	cgtp_input_clear(&tui->history.in);
+	if (cgtp_input_insert(&tui->history.in, text, strlen(text)) == CGTP_OK &&
+	    cgtp_editor_history_step(&tui->history, up ? -1 : 1))
+		set_text(w, tui->history.in.buf ? tui->history.in.buf : "", tui->history.in.len);
+}
+
+/* The window manager does the work; it toggles what it has. */
+static void fullscreen_action(Widget w, XEvent *e, String *params, Cardinal *n)
+{
+	Display *d = instance->display;
+	XEvent msg;
+
+	(void)w;
+	(void)e;
+	(void)params;
+	(void)n;
+	memset(&msg, 0, sizeof msg);
+	msg.xclient.type = ClientMessage;
+	msg.xclient.window = XtWindow(instance->shell);
+	msg.xclient.message_type = XInternAtom(d, "_NET_WM_STATE", False);
+	msg.xclient.format = 32;
+	msg.xclient.data.l[0] = 2;
+	msg.xclient.data.l[1] = (long)XInternAtom(d, "_NET_WM_STATE_FULLSCREEN", False);
+	msg.xclient.data.l[3] = 1;
+	XSendEvent(d, DefaultRootWindow(d), False,
+	           SubstructureNotifyMask | SubstructureRedirectMask, &msg);
+	XFlush(d);
 }
 
 /*
@@ -630,11 +796,16 @@ static void next_action(Widget w, XEvent *e, String *params, Cardinal *n)
 
 static XtActionsRec actions[] = {
 	{ "cgtp-submit", submit_action },
+	{ "cgtp-help", help_action },
 	{ "cgtp-cancel", cancel_action },
 	{ "cgtp-quit", quit_action },
 	{ "cgtp-pause", pause_action },
 	{ "cgtp-lock", lock_action },
-	{ "cgtp-find-next", next_action }
+	{ "cgtp-find-next", next_action },
+	{ "cgtp-clear", clear_action },
+	{ "cgtp-restore", restore_action },
+	{ "cgtp-history", history_action },
+	{ "cgtp-fullscreen", fullscreen_action }
 };
 
 static void enable(cgtp_tui *tui, enum button b, int on)
@@ -652,11 +823,16 @@ static cgtp_err x_open(const cgtp_tui_options *options, cgtp_tui **out)
 	Atom wm_delete;
 	int i;
 
-	(void)options;
 	*out = NULL;
 	tui = calloc(1, sizeof *tui);
 	if (!tui)
 		return CGTP_ERR_NOMEM;
+	cgtp_editor_init(&tui->history);
+	tui->targets = CGTP_SEL_CLIPBOARD | CGTP_SEL_PRIMARY;
+	if (options && options->selection && strcmp(options->selection, "primary") == 0)
+		tui->targets = CGTP_SEL_PRIMARY;
+	else if (options && options->selection && strcmp(options->selection, "clipboard") == 0)
+		tui->targets = CGTP_SEL_CLIPBOARD;
 	XtSetLanguageProc(NULL, NULL, NULL);
 	XtToolkitInitialize();
 	tui->app = XtCreateApplicationContext();
@@ -696,15 +872,30 @@ static cgtp_err x_open(const cgtp_tui_options *options, cgtp_tui **out)
 	                                          NULL);
 	tui->status = XtVaCreateManagedWidget("status", labelWidgetClass, paned, XtNlabel, "cgtp",
 	                                      XtNjustify, XtJustifyLeft, NULL);
+	tui->paned = paned;
+	tui->agent_box = XtVaCreateWidget("agents", boxWidgetClass, paned, XtNorientation,
+	                                  XtorientHorizontal, XtNshowGrip, False, NULL);
 	tui->input = XtVaCreateManagedWidget("input", asciiTextWidgetClass, paned, XtNheight, 90,
 	                                     XtNeditType, XawtextEdit, XtNwrap, XawtextWrapWord,
 	                                     XtNscrollVertical, XawtextScrollWhenNeeded, NULL);
 	XtOverrideTranslations(tui->input, XtParseTranslationTable(
 		"Shift<Key>Return: newline()\n"
 		"<Key>Return: cgtp-submit()\n"
+		"Mod1<Key>Escape: cgtp-fullscreen()\n"
 		"<Key>Escape: cgtp-cancel()\n"
+		"Ctrl<Key>Left: backward-word()\n"
+		"Ctrl<Key>Right: forward-word()\n"
+		"Ctrl<Key>Delete: kill-word()\n"
+		"Ctrl<Key>BackSpace: backward-kill-word()\n"
+		"Ctrl<Key>g: cgtp-clear()\n"
+		"Ctrl<Key>underscore: cgtp-restore()\n"
+		"Ctrl<Key>slash: cgtp-restore()\n"
+		"<Key>Up: cgtp-history(up)\n"
+		"<Key>Down: cgtp-history(down)\n"
 		"<Key>Pause: cgtp-pause()\n"
 		"<Key>Scroll_Lock: cgtp-lock()\n"
+		"<Key>F1: cgtp-help()\n"
+		"<Key>Help: cgtp-help()\n"
 		"<Key>F3: cgtp-find-next()"));
 	XtOverrideTranslations(tui->transcript, XtParseTranslationTable(
 		"<Btn4Down>: scroll-one-line-down() scroll-one-line-down() scroll-one-line-down()\n"
@@ -733,6 +924,174 @@ static cgtp_err x_open(const cgtp_tui_options *options, cgtp_tui **out)
 	return CGTP_OK;
 }
 
+static void free_agents(cgtp_tui *tui)
+{
+	size_t i;
+
+	for (i = 0; i < tui->nagents; i++) {
+		XtDestroyWidget(tui->agents[i]);
+		XFreePixmap(tui->display, tui->robots[i]);
+	}
+	free(tui->agents);
+	free(tui->robots);
+	tui->agents = NULL;
+	tui->robots = NULL;
+	tui->nagents = 0;
+}
+
+/* A 16x16 robot; antenna, head, eyes, mouth and ears follow the name. */
+static Pixmap robot(cgtp_tui *tui, const char *name)
+{
+	Display *d = tui->display;
+	Pixmap p = XCreatePixmap(d, DefaultRootWindow(d), ROBOT, ROBOT, 1);
+	GC gc = XCreateGC(d, p, 0, NULL);
+	uint32_t h = 2166136261u;
+	int x;
+
+	for (; *name; name++)
+		h = (h ^ (unsigned char)*name) * 16777619u;
+	XSetForeground(d, gc, 0);
+	XFillRectangle(d, p, gc, 0, 0, ROBOT, ROBOT);
+	XSetForeground(d, gc, 1);
+	switch ((h >> 1) % 3) {
+	case 0:
+		XFillRectangle(d, p, gc, 7, 1, 2, 3);
+		XFillRectangle(d, p, gc, 6, 0, 4, 2);
+		break;
+	case 1:
+		XDrawLine(d, p, gc, 3, 0, 5, 3);
+		XDrawLine(d, p, gc, 12, 0, 10, 3);
+		break;
+	default:
+		XFillRectangle(d, p, gc, 7, 1, 2, 3);
+		XFillRectangle(d, p, gc, 4, 0, 8, 1);
+		break;
+	}
+	XDrawRectangle(d, p, gc, 2, 4, 11, 9);
+	switch ((h >> 5) % 4) {
+	case 0:
+		XFillRectangle(d, p, gc, 4, 6, 2, 2);
+		XFillRectangle(d, p, gc, 10, 6, 2, 2);
+		break;
+	case 1:
+		XFillRectangle(d, p, gc, 5, 6, 1, 3);
+		XFillRectangle(d, p, gc, 10, 6, 1, 3);
+		break;
+	case 2:
+		XFillRectangle(d, p, gc, 4, 6, 8, 2);
+		break;
+	default:
+		XFillRectangle(d, p, gc, 4, 5, 3, 3);
+		XFillRectangle(d, p, gc, 9, 5, 3, 3);
+		break;
+	}
+	switch ((h >> 9) % 4) {
+	case 0:
+		XFillRectangle(d, p, gc, 5, 10, 6, 1);
+		break;
+	case 1:
+		for (x = 4; x <= 11; x += 2)
+			XFillRectangle(d, p, gc, x, 10, 1, 2);
+		break;
+	case 2:
+		XFillRectangle(d, p, gc, 6, 10, 1, 1);
+		XFillRectangle(d, p, gc, 9, 10, 1, 1);
+		XFillRectangle(d, p, gc, 7, 11, 2, 1);
+		break;
+	default:
+		XDrawRectangle(d, p, gc, 6, 10, 3, 1);
+		break;
+	}
+	if ((h >> 13) & 1) {
+		XFillRectangle(d, p, gc, 0, 7, 2, 3);
+		XFillRectangle(d, p, gc, 14, 7, 2, 3);
+	}
+	XFillRectangle(d, p, gc, 4, 14, 2, 2);
+	XFillRectangle(d, p, gc, 10, 14, 2, 2);
+	XFreeGC(d, gc);
+	return p;
+}
+
+static cgtp_err x_set_agents(cgtp_tui *tui, const cgtp_ui_agent *list, size_t count)
+{
+	static const char *const states[] = { "idle", "working", "waiting", "done", "failed" };
+	size_t i;
+
+	if (tui->agent_box && XtIsManaged(tui->agent_box))
+		XtUnmanageChild(tui->agent_box);
+	free_agents(tui);
+	if (!count)
+		return CGTP_OK;
+	tui->agents = calloc(count, sizeof *tui->agents);
+	tui->robots = calloc(count, sizeof *tui->robots);
+	if (!tui->agents || !tui->robots) {
+		free_agents(tui);
+		return CGTP_ERR_NOMEM;
+	}
+	for (i = 0; i < count; i++) {
+		const char *name = list[i].name ? list[i].name : "";
+		char label[96];
+		unsigned s = (unsigned)list[i].state;
+		size_t k;
+
+		snprintf(label, sizeof label, "%.48s: %s", name,
+		         T(states[s < sizeof states / sizeof states[0] ? s : 0]));
+		for (k = 0; label[k]; k++) {
+			if ((unsigned char)label[k] < 0x20 || label[k] == 0x7F)
+				label[k] = '?';
+		}
+		tui->robots[i] = robot(tui, name);
+		tui->agents[i] = XtVaCreateManagedWidget("agent", labelWidgetClass, tui->agent_box,
+		                                         XtNlabel, label, XtNleftBitmap,
+		                                         tui->robots[i], XtNborderWidth, 0, NULL);
+		tui->nagents++;
+	}
+	XtManageChild(tui->agent_box);
+	return CGTP_OK;
+}
+
+static cgtp_err x_history_add(cgtp_tui *tui, const char *text)
+{
+	return cgtp_editor_history_add(&tui->history, text);
+}
+
+static void x_history_clear(cgtp_tui *tui)
+{
+	cgtp_editor_history_clear(&tui->history);
+}
+
+/* There is no palette in this window; the menus cover the commands. */
+static cgtp_err x_set_commands(cgtp_tui *tui, const cgtp_ui_command *list, size_t count)
+{
+	(void)tui;
+	(void)list;
+	(void)count;
+	return CGTP_OK;
+}
+
+static cgtp_err x_set_completions(cgtp_tui *tui, const char *command, const char *const *words,
+                                  size_t count)
+{
+	(void)tui;
+	(void)command;
+	(void)words;
+	(void)count;
+	return CGTP_OK;
+}
+
+static cgtp_err x_ask_yes_no(cgtp_tui *tui, const char *question)
+{
+	char *copy = question ? dup_string(question) : NULL;
+
+	if (question && !copy)
+		return CGTP_ERR_NOMEM;
+	free(tui->question);
+	tui->question = copy;
+	answer_buttons(tui);
+	tui->dirty = 1;
+	return CGTP_OK;
+}
+
 static void free_messages(cgtp_tui *tui)
 {
 	size_t i;
@@ -747,6 +1106,11 @@ static void x_close(cgtp_tui *tui)
 	if (!tui)
 		return;
 	cgtp_x11_pictures_free(tui->pictures);
+	free_agents(tui);
+	cgtp_editor_free(&tui->history);
+	free(tui->question);
+	free(tui->cleared);
+	free(tui->primary);
 	XtDestroyWidget(tui->shell);
 	XtDestroyApplicationContext(tui->app);
 	free_messages(tui);
@@ -828,6 +1192,9 @@ static cgtp_err x_add_message(cgtp_tui *tui, cgtp_ui_role role, const char *text
 
 static void x_set_notice(cgtp_tui *tui, const char *message)
 {
+	/* Redrawing scrolls to the end, so only a change may do it. */
+	if (message ? tui->notice && strcmp(message, tui->notice) == 0 : !tui->notice)
+		return;
 	free(tui->notice);
 	tui->notice = message ? dup_string(message) : NULL;
 	tui->dirty = 1;
@@ -880,8 +1247,7 @@ static cgtp_err x_ask_approval(cgtp_tui *tui, const char *title, const char *bod
 	}
 	free(tui->approval);
 	tui->approval = text;
-	enable(tui, B_RUN, text != NULL);
-	enable(tui, B_DENY, text != NULL);
+	answer_buttons(tui);
 	tui->dirty = 1;
 	return CGTP_OK;
 }
@@ -973,7 +1339,14 @@ static const cgtp_tui_iface x_iface = {
 	x_suspend,
 	x_alert,
 	x_set_search,
-	x_insert_input
+	x_insert_input,
+	x_set_commands,
+	x_set_completions,
+	x_history_add,
+	x_history_clear,
+	x_ask_yes_no,
+	x_set_agents,
+	NULL /* run_foreground: there is no terminal to hand over */
 };
 
 static const cgtp_module_info x_info = {

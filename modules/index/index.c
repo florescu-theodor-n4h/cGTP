@@ -46,9 +46,10 @@ static const cgtp_tool_def defs[] = {
 	  "\"required\":[\"name\"]}" }
 };
 
-/* NUL separated names, as git reports them. */
+/* NUL separated names, as git reports them. `*cut` is set when there were
+* more than fit. */
 static cgtp_err list_files(const struct index *ix, cgtp_cancel_fn cancelled, void *cancel_data,
-                           cgtp_buf *out)
+	cgtp_buf *out, int *cut)
 {
 	static const char *const keep[] = { "PATH", "HOME", NULL };
 	const char *argv[] = {
@@ -63,8 +64,15 @@ static cgtp_err list_files(const struct index *ix, cgtp_cancel_fn cancelled, voi
 	o.argv = argv;
 	o.env_keep = keep;
 	err = cgtp_proc_run(&o, "", 0, out, LIST_LIMIT, 30000, cancelled, cancel_data, &res);
-	if (err == CGTP_OK && (res.exit_status != 0 || res.timed_out))
+	*cut = 0;
+	/* git is killed once the limit is reached, so its status says nothing. */
+	if (err == CGTP_OK && res.truncated) {
+		while (out->len && out->data[out->len - 1] != '\0')
+			out->len--;
+		*cut = 1;
+	} else if (err == CGTP_OK && (res.exit_status != 0 || res.timed_out)) {
 		err = CGTP_ERR_IO;
+	}
 	return err;
 }
 
@@ -88,15 +96,111 @@ static size_t identifier(const char *s, size_t n, char *out, size_t cap)
 	return i;
 }
 
-/* The name defined by a line, or zero. */
-static int definition(const char *line, size_t n, char *name, size_t cap)
+enum language { LANG_OTHER, LANG_C, LANG_SCRIPT, LANG_PYTHON };
+
+static enum language language_of(const char *path)
+{
+	static const struct {
+		const char *suffix;
+		enum language lang;
+	} known[] = {
+		{ ".c", LANG_C }, { ".h", LANG_C }, { ".cc", LANG_C }, { ".cpp", LANG_C },
+		{ ".hpp", LANG_C }, { ".java", LANG_C }, { ".go", LANG_C }, { ".rs", LANG_C },
+		{ ".js", LANG_SCRIPT }, { ".mjs", LANG_SCRIPT }, { ".jsx", LANG_SCRIPT },
+		{ ".ts", LANG_SCRIPT }, { ".tsx", LANG_SCRIPT }, { ".py", LANG_PYTHON }
+	};
+	const char *dot = strrchr(path, '.');
+	size_t i;
+
+	for (i = 0; dot && i < sizeof known / sizeof known[0]; i++) {
+		if (strcmp(dot, known[i].suffix) == 0)
+			return known[i].lang;
+	}
+	return LANG_OTHER;
+}
+
+/* Overwrites comments and the inside of strings with blanks, keeping the
+ * lines, so that nothing written there looks like code. */
+static void blank(char *s, size_t len, enum language lang)
+{
+	size_t i = 0;
+
+	while (lang != LANG_OTHER && i < len) {
+		char c = s[i];
+		char next = i + 1 < len ? s[i + 1] : '\0';
+		int python = lang == LANG_PYTHON;
+		int triple = python && (c == '"' || c == '\'') && next == c && i + 2 < len &&
+		             s[i + 2] == c;
+
+		if ((python && c == '#') || (!python && c == '/' && next == '/')) {
+			while (i < len && s[i] != '\n')
+				s[i++] = ' ';
+		} else if (!python && c == '/' && next == '*') {
+			while (i < len && !(s[i] == '*' && i + 1 < len && s[i + 1] == '/')) {
+				if (s[i] != '\n')
+					s[i] = ' ';
+				i++;
+			}
+			if (i < len) {
+				s[i] = s[i + 1] = ' ';
+				i += 2;
+			}
+		} else if (c == '"' || c == '`' ||
+		           (c == '\'' && (lang != LANG_C || next == '\\' ||
+		                          (i + 2 < len && s[i + 2] == '\'')))) {
+			size_t quotes = triple ? 3 : 1;
+
+			i += quotes;
+			while (i < len) {
+				if (s[i] == c && (!triple || (i + 2 < len && s[i + 1] == c && s[i + 2] == c)))
+					break;
+				/* An unclosed quote ends with its line. */
+				if (s[i] == '\n' && !triple && c != '`')
+					break;
+				if (s[i] == '\\' && i + 1 < len && s[i + 1] != '\n')
+					s[i++] = ' ';
+				if (s[i] != '\n')
+					s[i] = ' ';
+				i++;
+			}
+			if (i < len && s[i] == c)
+				i += quotes;
+		} else {
+			i++;
+		}
+	}
+}
+
+/* True when the parameter list opening at `s` is followed by ';' or ',',
+ * which makes it a declaration or a call, not a definition. */
+static int declaration(const char *s, size_t len)
+{
+	size_t i;
+	int depth = 0;
+
+	for (i = 0; i < len; i++) {
+		if (s[i] == '(')
+			depth++;
+		else if (s[i] == ')' && --depth == 0)
+			break;
+	}
+	for (i++; i < len && strchr(" \t\r\n", s[i]); i++)
+		;
+	return i < len && (s[i] == ';' || s[i] == ',');
+}
+
+/* The name defined by the line of `n` bytes, or zero. `rest` counts the
+ * bytes from the line's start to the end of the file. */
+static int definition(const char *line, size_t n, size_t rest, enum language lang, char *name,
+                      size_t cap)
 {
 	static const char *const keywords[] = {
 		"struct", "class", "enum", "union", "interface", "trait", "def", "fn", "func",
-		"function", "#define"
+		"function"
 	};
 	static const char *const statements[] = {
-		"if", "for", "while", "switch", "return", "else", "case", "do", "sizeof"
+		"if", "for", "while", "switch", "return", "else", "case", "do", "sizeof", "func",
+		"function"
 	};
 	size_t indent = 0;
 	size_t i;
@@ -105,6 +209,16 @@ static int definition(const char *line, size_t n, char *name, size_t cap)
 
 	while (indent < n && (line[indent] == ' ' || line[indent] == '\t'))
 		indent++;
+	if (indent < n && line[indent] == '#') {
+		for (i = indent + 1; i < n && (line[i] == ' ' || line[i] == '\t'); i++)
+			;
+		if (n - i <= 6 || strncmp(line + i, "define", 6) != 0 ||
+		    (line[i + 6] != ' ' && line[i + 6] != '\t'))
+			return 0;
+		for (i += 6; i < n && (line[i] == ' ' || line[i] == '\t'); i++)
+			;
+		return identifier(line + i, n - i, name, cap) != 0;
+	}
 	/* Modifiers before a keyword do not matter. */
 	i = indent;
 	while (i < n) {
@@ -120,17 +234,25 @@ static int definition(const char *line, size_t n, char *name, size_t cap)
 
 				while (at < n && (line[at] == ' ' || line[at] == '\t'))
 					at++;
+				/* A Go method names its receiver first. */
+				if (at < n && line[at] == '(' && strcmp(keywords[k], "func") == 0) {
+					while (at < n && line[at] != ')')
+						at++;
+					while (at < n && (line[at] == ')' || line[at] == ' '))
+						at++;
+				}
 				len = identifier(line + at, n - at, name, cap);
 				if (!len)
 					break;
 				at += len;
 				while (at < n && line[at] == ' ')
 					at++;
-				/* "struct foo *p;" uses a type, it does not define it. */
-				if (keywords[k][0] != '#' && at < n &&
-				    !strchr("{(:<", line[at]) && strncmp(line + at, "extends", 7) != 0 &&
+				/* "struct foo *p;" uses a type, it does not define it; a
+				 * function may still follow, as in "struct foo *get(". */
+				if (at < n && !strchr("{(:<[\r", line[at]) &&
+				    strncmp(line + at, "extends", 7) != 0 &&
 				    strncmp(line + at, "implements", 10) != 0)
-					return 0;
+					goto function;
 				return 1;
 			}
 		}
@@ -144,8 +266,9 @@ static int definition(const char *line, size_t n, char *name, size_t cap)
 			i += len + 1;
 		}
 	}
+function:
 	/* A C style function: unindented, "name(" and no ';' at the end. */
-	if (indent != 0 || n == 0 || !word_char(line[0]))
+	if (lang == LANG_PYTHON || indent != 0 || n == 0 || !word_char(line[0]))
 		return 0;
 	open = memchr(line, '(', n);
 	if (!open || memchr(line, '=', (size_t)(open - line)))
@@ -153,7 +276,7 @@ static int definition(const char *line, size_t n, char *name, size_t cap)
 	end = n;
 	while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\r'))
 		end--;
-	if (end == 0 || line[end - 1] == ';')
+	if (end == 0 || line[end - 1] == ';' || declaration(open, rest - (size_t)(open - line)))
 		return 0;
 	i = (size_t)(open - line);
 	while (i > 0 && line[i - 1] == ' ')
@@ -188,17 +311,31 @@ static cgtp_err append_hit(cgtp_buf *out, const char *path, size_t line, const c
 /* Scans one file for matching lines, or definitions when `match` is NULL
  * (all of them when `name` is NULL too). */
 static cgtp_err scan(const struct index *ix, const char *path, const cgtp_match *match,
-                     const char *name, cgtp_buf *out, int *hits)
+                     const char *name, cgtp_buf *out, int *hits, char *reason, size_t reason_cap)
 {
+	enum language lang = language_of(path);
+	char *code = NULL;
+	int continued = 0;
 	char *data = NULL;
 	size_t len = 0;
 	size_t pos = 0;
 	size_t line = 0;
-	char reason[256];
 	cgtp_err err = CGTP_OK;
 
-	if (cgtp_project_read(ix->project, path, &data, &len, reason, sizeof reason) != CGTP_OK)
+	/* A search passes over what cannot be read; a single file reports it. */
+	if (cgtp_project_read(ix->project, path, &data, &len, reason, reason_cap) != CGTP_OK)
 		return CGTP_OK;
+	if (reason_cap)
+		reason[0] = '\0';
+	if (!match) {
+		code = malloc(len + 1);
+		if (!code) {
+			free(data);
+			return CGTP_ERR_NOMEM;
+		}
+		memcpy(code, data, len + 1);
+		blank(code, len, lang);
+	}
 	while (err == CGTP_OK && pos < len && *hits < MAX_HITS && out->len < RESULT_LIMIT) {
 		const char *s = data + pos;
 		const char *nl = memchr(s, '\n', len - pos);
@@ -211,7 +348,11 @@ static cgtp_err scan(const struct index *ix, const char *path, const cgtp_match 
 		} else {
 			char found[128];
 
-			hit = definition(s, n, found, sizeof found) && (!name || strcmp(found, name) == 0);
+			/* The body of a multi line macro defines nothing. */
+			hit = !continued &&
+			      definition(code + pos, n, len - pos, lang, found, sizeof found) &&
+			      (!name || strcmp(found, name) == 0);
+			continued = (n && s[n - 1] == '\\') || (n > 1 && s[n - 1] == '\r' && s[n - 2] == '\\');
 		}
 		if (hit) {
 			err = append_hit(out, path, line, s, n);
@@ -219,6 +360,7 @@ static cgtp_err scan(const struct index *ix, const char *path, const cgtp_match 
 		}
 		pos += n + 1;
 	}
+	free(code);
 	free(data);
 	return err;
 }
@@ -238,12 +380,19 @@ static cgtp_err query(struct index *ix, const char *tool, const cgtp_json *in,
 	size_t pos = 0;
 	size_t count = 0;
 	int hits = 0;
+	int cut = 0;
+	char reason[512] = "";
 	cgtp_err err;
 
 	if (strcmp(tool, "index_outline") == 0) {
 		if (!path)
 			goto invalid;
-		err = scan(ix, path, NULL, NULL, out, &hits);
+		snprintf(reason, sizeof reason, "Refused: cannot read that file");
+		err = scan(ix, path, NULL, NULL, out, &hits, reason, sizeof reason);
+		if (err == CGTP_OK && reason[0]) {
+			*is_error = 1;
+			err = cgtp_buf_append_str(out, reason);
+		}
 		goto done;
 	}
 	if (searching && (!pattern || cgtp_match_new(pattern, &match) != CGTP_OK))
@@ -257,7 +406,7 @@ static cgtp_err query(struct index *ix, const char *tool, const cgtp_json *in,
 		goto invalid;
 	}
 	cgtp_buf_init(&files);
-	err = list_files(ix, cancelled, cancel_data, &files);
+	err = list_files(ix, cancelled, cancel_data, &files, &cut);
 	if (err == CGTP_ERR_IO) {
 		*is_error = 1;
 		err = cgtp_buf_append_str(out, "The index needs a git repository");
@@ -276,18 +425,19 @@ static cgtp_err query(struct index *ix, const char *tool, const cgtp_json *in,
 			if (err == CGTP_OK)
 				err = cgtp_buf_append_str(out, "\n");
 		} else {
-			err = scan(ix, file, match, name, out, &hits);
+			err = scan(ix, file, match, name, out, &hits, NULL, 0);
 		}
 		if (cancelled && cancelled(cancel_data))
 			err = CGTP_ERR_CANCELLED;
 	}
+	cut = cut || count == MAX_FILES;
 	cgtp_buf_free(&files);
 done:
 	cgtp_match_free(match);
 	cgtp_match_free(only);
 	if (err == CGTP_OK && !out->len)
-		err = cgtp_buf_append_str(out, "(nothing found)");
-	else if (err == CGTP_OK && (hits == MAX_HITS || out->len >= RESULT_LIMIT))
+		err = cgtp_buf_append_str(out, "(nothing found)\n");
+	if (err == CGTP_OK && !*is_error && (cut || hits == MAX_HITS || out->len >= RESULT_LIMIT))
 		err = cgtp_buf_append_str(out, "[more results cut off; narrow the pattern]");
 	return err;
 
@@ -344,6 +494,7 @@ static cgtp_err index_command(cgtp_tool_host *host, const char *args, cgtp_buf *
 	size_t pos = 0;
 	size_t count = 0;
 	char line[CGTP_PROJECT_PATH_MAX + 64];
+	int cut = 0;
 	cgtp_err err;
 
 	if (strcmp(args, "on") == 0) {
@@ -358,7 +509,7 @@ static cgtp_err index_command(cgtp_tool_host *host, const char *args, cgtp_buf *
 	if (!ix->on)
 		return cgtp_buf_append_str(reply, "The index works in IDE mode: /ide on");
 	cgtp_buf_init(&files);
-	err = list_files(ix, NULL, NULL, &files);
+	err = list_files(ix, NULL, NULL, &files, &cut);
 	while (err == CGTP_OK && pos < files.len && count < MAX_FILES) {
 		const char *file = files.data + pos;
 
@@ -373,7 +524,8 @@ static cgtp_err index_command(cgtp_tool_host *host, const char *args, cgtp_buf *
 		}
 	}
 	if (err == CGTP_OK && strcmp(args, "files") != 0) {
-		snprintf(line, sizeof line, "%zu files indexed in %s", count, ix->project);
+		snprintf(line, sizeof line, "%zu%s files indexed in %s", count,
+		         cut || count == MAX_FILES ? "+" : "", ix->project);
 		err = cgtp_buf_append_str(reply, line);
 	}
 	cgtp_buf_free(&files);

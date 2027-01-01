@@ -87,6 +87,7 @@ void cgtp_config_free(cgtp_config *cfg)
 		free(cfg->brave_api_key);
 	}
 	free(cfg->clipboard);
+	free(cfg->selection);
 	free(cfg->frontend);
 	free(cfg->language);
 	free(cfg->npx_path);
@@ -181,6 +182,14 @@ static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, c
 		}
 		return set_string(&cfg->clipboard, val, vlen);
 	}
+	if (is_word(key, klen, "selection")) {
+		if (!is_word(val, vlen, "primary") && !is_word(val, vlen, "clipboard") &&
+		    !is_word(val, vlen, "both")) {
+			fail(errbuf, errcap, "selection must be primary, clipboard or both", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->selection, val, vlen);
+	}
 	if (is_word(key, klen, "language")) {
 		size_t i;
 
@@ -225,13 +234,16 @@ static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, c
 		cfg->thinking_budget = vlen == 1 && val[0] == '0' ? 0 : n;
 		return CGTP_OK;
 	}
-	if (is_word(key, klen, "mcp_lazy") || is_word(key, klen, "mouse")) {
+	if (is_word(key, klen, "mcp_lazy") || is_word(key, klen, "mouse") ||
+	    is_word(key, klen, "enterprise")) {
 		if (parse_bool(val, vlen, &b) != 0) {
 			fail(errbuf, errcap, "expected true or false", NULL, line);
 			return CGTP_ERR_PARSE;
 		}
 		if (is_word(key, klen, "mouse"))
 			cfg->mouse = b;
+		else if (is_word(key, klen, "enterprise"))
+			cfg->enterprise = b;
 		else
 			cfg->mcp_lazy = b;
 		return CGTP_OK;
@@ -643,7 +655,8 @@ cgtp_err cgtp_config_load(cgtp_config *cfg, const char *path, char *errbuf, size
 
 int cgtp_config_is_core_key(const char *key)
 {
-	static const char *const spaces[] = { "price.", "budget.", "files.", "pins.", "ide.", "fleet." };
+	static const char *const spaces[] = { "price.", "budget.", "files.", "pins.", "ide.", "fleet.", "debug.",
+		"provider.", "models.", "compact.", "prompt.", "coreutils.", "lsp.", "agents.", "duck." };
 	size_t i;
 
 	for (i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
@@ -708,6 +721,12 @@ cgtp_err cgtp_config_apply_policy(cgtp_config *cfg)
 
 			for (i = 0; i < cfg->extra_count; i++) {
 				if (strncmp(cfg->extra_keys[i], "price.", 6) == 0 ||
+				    strncmp(cfg->extra_keys[i], "provider.", 9) == 0 ||
+				    strncmp(cfg->extra_keys[i], "models.", 7) == 0 ||
+				    strncmp(cfg->extra_keys[i], "compact.", 8) == 0 ||
+				    strncmp(cfg->extra_keys[i], "prompt.", 7) == 0 ||
+				    strncmp(cfg->extra_keys[i], "agents.", 7) == 0 ||
+				    strncmp(cfg->extra_keys[i], "duck.", 5) == 0 ||
 				    strncmp(cfg->extra_keys[i], "budget.", 7) == 0) {
 					cfg->extra_keys[kept] = cfg->extra_keys[i];
 					cfg->extra_values[kept++] = cfg->extra_values[i];

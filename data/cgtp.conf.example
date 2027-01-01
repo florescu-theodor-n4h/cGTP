@@ -116,6 +116,38 @@ sidebar=false
 # gpio.read_pins=17
 # gpio.write_pins=22:0-1
 # gpio.armed=false
+# DolDoc documents (.DD): tool_modules=doldoc
+# doldoc.root=/home/me/docs
+
+# No warning when more than 100 is spent without input from you.
+# enterprise=false
+
+# Where copying writes: primary, clipboard or both.
+# selection=both
+
+# Other providers and models, as provider:model.
+# provider.openai.base_url=http://localhost:11434/v1/chat/completions
+# models.list=openai:llama3.2
+# models.compact=openai:llama3.2
+# compact.tokens=100000
+# prompt.guidance=true
+# prompt.preferred_tokens=50000
+
+# Sub-agents and the rubber duck (never Claude reviewing Claude).
+# agents.enabled=true
+# agents.max=4
+# agents.max_turns=8
+# agents.token_budget=0
+# duck.model=openai:llama3.2
+
+# Web pages, remote boards and GDB: tool_modules=fetch,remote,gdb
+# remote.host.board=root@192.168.1.20:22
+# gdb.root=/home/me/fw/build
+
+# Request overrides, only without age rating and restricted mode; /debug save
+# appends them. An empty value switches one off.
+# debug.header.anthropic-beta=""
+# debug.body.temperature="0.5"
 
 # ---------------------------------------------------------------------------
 # Policy for shared or family installations.

@@ -1,5 +1,9 @@
 option('curl_prefix', type: 'string', value: '/opt/curl8-quic',
        description: 'Prefix of the dynamically linked libcurl used by the Anthropic provider (empty: use pkg-config)')
+option('doldoc', type: 'feature', value: 'auto',
+       description: 'DolDoc tool module (needs doldoc.h and libdoldoc.so.1.0.0)')
+option('doldoc_dir', type: 'string', value: '',
+       description: 'Directory holding doldoc.h and libdoldoc.so.1.0.0 (empty: the source root)')
 option('tests', type: 'feature', value: 'enabled',
        description: 'Build and register the unit tests')
 option('x11', type: 'feature', value: 'auto',

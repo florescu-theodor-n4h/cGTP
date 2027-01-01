@@ -9,7 +9,7 @@
 #include "text.h"
 
 /* Controls and bidirectional overrides could disguise what code does. */
-static int unsafe(uint32_t cp)
+int cgtp_viewer_unsafe(uint32_t cp)
 {
 	return (cp < 0x20 && cp != '\n') || (cp >= 0x7F && cp < 0xA0) || cp == 0x061C ||
 	       cp == 0x200E || cp == 0x200F || (cp >= 0x202A && cp <= 0x202E) ||
@@ -31,7 +31,7 @@ static char *display_copy(const char *s, size_t len)
 		if (cp == '\t') {
 			memcpy(out + o, "    ", 4);
 			o += 4;
-		} else if (unsafe(cp) || cp == 0xFFFD) {
+		} else if (cgtp_viewer_unsafe(cp) || cp == 0xFFFD) {
 			out[o++] = '?';
 		} else {
 			memcpy(out + o, s + i, n);

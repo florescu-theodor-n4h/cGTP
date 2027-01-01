@@ -20,7 +20,10 @@
 extern "C" {
 #endif
 
-#define CGTP_CLIP_IFACE_VERSION 1u
+#define CGTP_CLIP_IFACE_VERSION 2u
+
+#define CGTP_SEL_CLIPBOARD 1u
+#define CGTP_SEL_PRIMARY 2u
 
 typedef struct cgtp_clip_sink cgtp_clip_sink;
 
@@ -29,8 +32,10 @@ typedef struct cgtp_clip_iface {
 	/* CGTP_ERR_UNSUPPORTED when no display is reachable. */
 	cgtp_err (*open)(cgtp_clip_sink **out);
 	void (*close)(cgtp_clip_sink *sink);
-	/* Copies `text` (UTF-8) and takes over the selection. Thread safe. */
+	/* Copies `text` (UTF-8) and takes over the selections. Thread safe. */
 	cgtp_err (*copy)(cgtp_clip_sink *sink, const char *text, size_t len);
+	/* Which selections copy() writes, CGTP_SEL_*; both until called. */
+	void (*set_targets)(cgtp_clip_sink *sink, unsigned targets);
 } cgtp_clip_iface;
 
 #ifdef __cplusplus

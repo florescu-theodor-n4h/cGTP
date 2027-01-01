@@ -44,6 +44,15 @@ CGTP_API cgtp_err cgtp_tools_new(const cgtp_tools_options *options, cgtp_tools *
 CGTP_API void cgtp_tools_free(cgtp_tools *tools);
 CGTP_API const cgtp_tool_host *cgtp_tools_host(cgtp_tools *tools);
 
+/* Offers a catalog of an earlier run without starting the server. Call once,
+ * before the first request. */
+CGTP_API void cgtp_tools_set_catalog(cgtp_tools *tools, const char *catalog);
+/*
+ * The tools the MCP server listed, when it was just queried, for the caller
+ * to keep; free() it. NULL otherwise. Call while no request is running.
+ */
+CGTP_API char *cgtp_tools_take_catalog(cgtp_tools *tools);
+
 /*
  * Adds the tools of a module (borrowed until cgtp_tools_free). Names that
  * clash with tools already offered are dropped with a notice.

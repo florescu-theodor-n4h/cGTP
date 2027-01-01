@@ -27,7 +27,8 @@ typedef enum cgtp_api_event_type {
 	CGTP_API_EV_APPROVAL,   /* text: what the user must allow or deny */
 	CGTP_API_EV_TOOL,       /* text: "name\tinput JSON" of a tool call */
 	CGTP_API_EV_DONE,       /* result: finished successfully */
-	CGTP_API_EV_ERROR       /* result: failed or cancelled (terminal) */
+	CGTP_API_EV_ERROR,      /* result: failed or cancelled (terminal) */
+	CGTP_API_EV_SPEND       /* the reply passed limits.warn; it goes on */
 } cgtp_api_event_type;
 
 typedef struct cgtp_api_event {
@@ -68,6 +69,7 @@ typedef struct cgtp_api_limits {
 	int seconds;      /* 0: no time limit */
 	double money;     /* 0: no spending limit */
 	cgtp_price price; /* used with `money` */
+	double warn;      /* cost of one reply worth reporting, 0: none */
 } cgtp_api_limits;
 
 /* Applies to requests submitted afterwards. */

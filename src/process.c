@@ -358,6 +358,65 @@ static void kill_all(const cgtp_proc *p)
 	kill(-p->pid, SIGKILL);
 }
 
+cgtp_err cgtp_proc_foreground(const cgtp_spawn_options *o, int *exit_status)
+{
+	static const int interrupts[] = { SIGINT, SIGQUIT, SIGTSTP };
+	struct sigaction before[3];
+	struct sigaction ignore;
+	posix_spawnattr_t attr;
+	sigset_t defaults;
+	char **env;
+	pid_t pid = 0;
+	pid_t got;
+	int status = 0;
+	size_t i;
+	int rc;
+
+	if (!o || !o->argv || !o->argv[0] || !exit_status)
+		return CGTP_ERR_INVALID;
+	env = build_env(o);
+	if (!env)
+		return CGTP_ERR_NOMEM;
+	if (posix_spawnattr_init(&attr) != 0) {
+		free_env(env);
+		return CGTP_ERR_IO;
+	}
+	memset(&ignore, 0, sizeof ignore);
+	ignore.sa_handler = SIG_IGN;
+	sigemptyset(&ignore.sa_mask);
+	for (i = 0; i < 3; i++)
+		sigaction(interrupts[i], &ignore, &before[i]);
+	/* The program keeps ignoring Ctrl+Z: nothing could resume it. */
+	sigemptyset(&defaults);
+	sigaddset(&defaults, SIGINT);
+	sigaddset(&defaults, SIGQUIT);
+	rc = posix_spawnattr_setsigdefault(&attr, &defaults);
+	if (!rc)
+		rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+	if (!rc)
+		rc = posix_spawn(&pid, o->program ? o->program : o->argv[0], NULL, &attr,
+		                 (char *const *)o->argv, env);
+	if (!rc) {
+		for (;;) {
+			got = waitpid(pid, &status, WUNTRACED);
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got == pid && WIFSTOPPED(status)) {
+				kill(pid, SIGCONT);
+				continue;
+			}
+			break;
+		}
+		*exit_status = got == pid && WIFEXITED(status) ? WEXITSTATUS(status) :
+		               got == pid && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+	}
+	for (i = 0; i < 3; i++)
+		sigaction(interrupts[i], &before[i], NULL);
+	posix_spawnattr_destroy(&attr);
+	free_env(env);
+	return !rc ? CGTP_OK : rc == ENOENT ? CGTP_ERR_NOT_FOUND : CGTP_ERR_IO;
+}
+
 void cgtp_proc_free(cgtp_proc *p)
 {
 	if (!p)

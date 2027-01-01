@@ -10,6 +10,7 @@
 #include <stddef.h>
 
 #include "common.h"
+#include "json.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,7 @@ typedef struct cgtp_http_response {
 	long status;      /* 0 when no response was received */
 	int retry_after;  /* seconds, 0 if not sent */
 	char error[256];  /* transport failure description */
+	char headers[2048]; /* response header lines, cut when longer */
 } cgtp_http_response;
 
 /* Receives the body as it arrives; return non-zero to abort. */
@@ -36,7 +38,14 @@ CGTP_API void cgtp_http_free(cgtp_http *http);
 CGTP_API void cgtp_http_wake(cgtp_http *http);
 
 /*
- * `headers` is NULL terminated. CGTP_OK means the exchange completed,
+ * GETs a model list of the {"data":[{"id":...}]} form and appends the ids,
+ * one per line; ids with unexpected characters are left out.
+ */
+CGTP_API cgtp_err cgtp_http_list_ids(cgtp_http *http, const char *url, const char *const *headers,
+                                     cgtp_cancel_fn cancelled, void *cancel_data, cgtp_buf *out);
+
+/*
+ * `headers` is NULL terminated; a NULL `body` makes a GET. CGTP_OK means the exchange completed,
  * whatever the status; CGTP_ERR_PROTOCOL that `on_data` aborted it.
  */
 CGTP_API cgtp_err cgtp_http_post(cgtp_http *http, const char *url, const char *const *headers,

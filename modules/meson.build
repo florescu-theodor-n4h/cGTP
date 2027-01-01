@@ -84,3 +84,38 @@ pictures_mod = shared_module('cgtp_pictures', 'pictures/pictures.c',
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)
+
+# TempleOS DolDoc documents, on a prebuilt libdoldoc and its header.
+fs = import('fs')
+doldoc_dir = get_option('doldoc_dir')
+if doldoc_dir == ''
+  doldoc_dir = meson.project_source_root()
+endif
+doldoc_found = fs.is_file(doldoc_dir / 'doldoc.h') and fs.is_file(doldoc_dir / 'libdoldoc.so.1.0.0')
+if get_option('doldoc').enabled() and not doldoc_found
+  error('doldoc.h and libdoldoc.so.1.0.0 not found in ' + doldoc_dir)
+endif
+doldoc_found = doldoc_found and not get_option('doldoc').disabled()
+
+if doldoc_found
+  # Copied under the soname, so the module finds it next to itself.
+  doldoc_so = configure_file(input: doldoc_dir / 'libdoldoc.so.1.0.0',
+    output: 'libdoldoc.so.1', copy: true, install: true, install_dir: install_libdir)
+  configure_file(input: doldoc_dir / 'doldoc.h', output: 'doldoc.h', copy: true)
+
+  doldoc_mod = shared_module('cgtp_tools_doldoc', 'doldoc/dd.c',
+    name_prefix: '',
+    include_directories: [inc, include_directories('.')],
+    dependencies: [module_dep, message_dep, sandbox_dep, expand_dep],
+    link_args: [meson.current_build_dir() / 'libdoldoc.so.1'],
+    build_rpath: meson.current_build_dir(),
+    install: true,
+    install_dir: install_libdir,
+    install_rpath: origin_rpath)
+endif
+
+subdir('coreutils')
+subdir('remote')
+subdir('gdb')
+subdir('lsp')
+subdir('fetch')

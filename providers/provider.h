@@ -22,6 +22,7 @@
 
 #include <stddef.h>
 
+#include "debug.h"
 #include "module.h"
 #include "toolhost.h"
 
@@ -29,7 +30,7 @@
 extern "C" {
 #endif
 
-#define CGTP_PROVIDER_IFACE_VERSION 4u
+#define CGTP_PROVIDER_IFACE_VERSION 5u
 
 typedef struct cgtp_provider cgtp_provider;
 
@@ -101,6 +102,15 @@ typedef struct cgtp_provider_iface {
 	/* 0 turns thinking off; CGTP_ERR_UNSUPPORTED if the provider has none.
 	 * A provider may switch it off itself when the server rejects it. */
 	cgtp_err (*set_thinking)(cgtp_provider *provider, int budget);
+	/* Copies the overrides and records each exchange; NULL turns both off. */
+	cgtp_err (*set_debug)(cgtp_provider *provider, const cgtp_overrides *overrides);
+	/* Appends the last exchange; CGTP_ERR_NOT_FOUND when none was recorded.
+	 * May be called from any thread. */
+	cgtp_err (*describe_exchange)(cgtp_provider *provider, cgtp_buf *out);
+	/* Appends the ids of the models the server offers, one per line.
+	 * Blocks; called while no request is in flight. May be NULL. */
+	cgtp_err (*list_models)(cgtp_provider *provider, cgtp_cancel_fn cancelled, void *cancel_data,
+	                        cgtp_buf *out);
 } cgtp_provider_iface;
 
 #ifdef __cplusplus

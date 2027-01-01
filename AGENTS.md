@@ -28,9 +28,12 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
 
 - Release build: `meson setup build-release --buildtype=release`.
 - libcurl comes from `-Dcurl_prefix=/opt/curl8-quic`; `-Dcurl_prefix=` uses pkg-config.
-- Run tests under valgrind at `/opt/valgrind/bin/valgrind` (set
-  `VALGRIND_LIB=/opt/valgrind/libexec/valgrind`). Sanitizers are unreliable on
-  this riscv64 kernel (ASan crashes at startup); do not rely on them.
+- Run tests under valgrind at `/opt/valgrind/bin/valgrind` (no `VALGRIND_LIB`
+  needed); `tools/valgrind.sh` stands in for the executable in the end-to-end
+  tests. Sanitizers are unreliable on this riscv64 kernel (ASan crashes at
+  startup); do not rely on them.
+- Read and edit files with editor tools, not `cat`, `sed` or heredocs.
+  Parallel agents each build in their own directory (`/tmp/cgtp-b-<name>`).
 - The warnings must stay at zero for our code (`warning_level=3`).
 - Live smoke test: point `ANTHROPIC_BASE_URL` at a local mock SSE server and
   set `CGTP_CONFIG`/`CGTP_DB` to throw-away files; never test with real keys
@@ -50,7 +53,9 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
    `src/sandbox.c` (built with `-D_XOPEN_SOURCE=700`): child processes go
    through `posix_spawn` there, never `system()`, `popen()` or a shell.
 3. Allowed third-party libraries: libltdl, ncursesw, sqlite3, libcurl, the
-   `prettyprint` and `bittyhttp` (web front end, MIT) subprojects, and
+   `prettyprint` and `bittyhttp` (web front end, MIT) subprojects, the
+   prebuilt `libdoldoc` (optional `doldoc` tool module, GPL-3.0-or-later),
+   `libpcre2-8` (10.38 or newer, `coreutils` module), and
    optionally libX11/libXt/libXaw for the X11
    modules. Anything new needs a Meson wrap or an installed shared library,
    agreed first. External programs (`wl-copy`, `npx`, sandbox launchers) are
@@ -72,6 +77,14 @@ sh tools/check-dynamic.sh build    # same dynamic-linking check by hand
    `cgtp_sandbox_verify()` right before the run, after the user approved
    that exact code, with `require_isolation` set.
 
+Host programs that exist today without a sandbox, each hardened and opt in:
+`git` (git module and coreutils' `find`), `clangd` (`/ide`), `ssh`, `telnet`,
+registered services and `nmblookup` (`remote`, approved per call) and `gdb`
+(never the debugged program). The user's own `!command` runs in `/bin/sh`
+through `cgtp_proc_foreground`, only without age rating and restricted mode,
+never from the web front end and never from model output. Do not add to this
+list without the owner.
+
 See `MODULES.md` for the dependency graph; keep it current.
 
 ## Layout
@@ -87,6 +100,13 @@ See `MODULES.md` for the dependency graph; keep it current.
 | `src/process.[ch]`, `src/sandbox.[ch]` | platform layer: `posix_spawn`, isolation probe, sandbox verifier |
 | `src/tools.[ch]`, `src/mcp.[ch]`, `src/toolhost.h` | closed tool set, MCP stdio client, worker/tool and toolset contracts |
 | `src/session.[ch]`, `src/export.[ch]`, `src/i18n.[ch]` | session tools (summary, alerts, stop, subtask), file export (md/rtf/txt), translations |
+| `src/debug.[ch]`, `src/debugcmd.c` | request overrides, redacted exchange record, suggested fixes; the `/debug` command (only without age rating and restricted mode) |
+| `src/providers.c`, `prompt.c`, `grant.c`, `helpers.c` | parts of module `app`: several providers, built-in instructions, `%file`, sub-agent wiring |
+| `src/agents/` | `libcgtp_agents`: steerable sub-agents and the rubber duck |
+| `modules/coreutils/`, `modules/lsp/` | `/ide` file and text tools; clangd client |
+| `modules/fetch/`, `modules/remote/`, `modules/gdb/` | web fetch; ssh, telnet, services; GDB/MI |
+| `tui/editor.[ch]`, `tui/snippet.[ch]`, `tui/palette.[ch]` | prompt editing, snippet editor, command palette |
+| `modules/doldoc/` | DolDoc document tools on `libdoldoc` (`doldoc.h` and the library are not committed) |
 | `tui/` | `tui.h` (front end interface), ncurses UI, `render.c`, `highlight.c`, `input.c`, `text.c`, `blocks.c`, `viewer.c`, `clipboard.c` |
 | `tui/x11.c`, `tui/x11_pictures.c`, `tui/clip_x11.c`, `tui/clipsink.h`, `tui/pictures.h` | optional Athena front end and picture window, X11 selection module, their interfaces |
 | `providers/provider.h`, `providers/http.[ch]` | provider ABI, shared libcurl transport |

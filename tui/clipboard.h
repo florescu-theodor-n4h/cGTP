@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
  * Copyright (C) 2026 cGTP contributors
  *
- * Clipboard backends: the OSC 52 terminal sequence, its xterm variant that
- * also sets the primary selection, the optional wl-copy program and an
- * optional selection owning module (X11).
+ * Clipboard backends: the OSC 52 terminal sequence and its xterm variant,
+ * the optional wl-copy program and an optional selection owning module
+ * (X11). Each writes CLIPBOARD, PRIMARY or both.
  */
 #ifndef CGTP_TUI_CLIPBOARD_H
 #define CGTP_TUI_CLIPBOARD_H
@@ -21,10 +21,15 @@ typedef struct cgtp_clipboard {
 	const cgtp_clip_iface *x11; /* NULL when the module is not loaded */
 	cgtp_clip_sink *sink;       /* opened on first use */
 	int sink_failed;
+	unsigned targets;           /* CGTP_SEL_* */
 } cgtp_clipboard;
 
 CGTP_API void cgtp_clipboard_init(cgtp_clipboard *cb, const char *mode, const cgtp_clip_iface *x11);
 CGTP_API void cgtp_clipboard_free(cgtp_clipboard *cb);
+
+/* "primary", "clipboard" or "both"; anything else, or NULL, means both. */
+CGTP_API void cgtp_clipboard_set_selection(cgtp_clipboard *cb, const char *name);
+CGTP_API const char *cgtp_clipboard_selection(const cgtp_clipboard *cb);
 
 /*
  * On success `*used` names the backend. CGTP_ERR_INVALID means the text is

@@ -27,6 +27,8 @@ struct cgtp_provider {
 	char *url;
 	int max_tokens;
 	int streaming;
+	cgtp_overrides *debug; /* NULL: no overrides, nothing recorded */
+	cgtp_buf exchange;
 };
 
 struct reply {
@@ -82,6 +84,8 @@ static void destroy(cgtp_provider *p)
 	free(p->model);
 	free(p->system_prompt);
 	free(p->url);
+	free(p->debug);
+	cgtp_buf_free(&p->exchange);
 	mtx_destroy(&p->lock);
 	free(p);
 }
@@ -149,9 +153,14 @@ static cgtp_err build_body(const cgtp_provider *p, const cgtp_chat_request *req,
 	err = cgtp_buf_append_str(out, "{\"model\":");
 	if (err == CGTP_OK)
 		err = cgtp_json_write_string(out, p->model, strlen(p->model));
-	snprintf(num, sizeof num, ",\"%s\":%d,\"stream\":%s,\"messages\":[",
-	         strstr(p->url, "api.openai.com") ? "max_completion_tokens" : "max_tokens",
-	         p->max_tokens, p->streaming ? "true" : "false");
+	if (err == CGTP_OK && !cgtp_override_get(p->debug, 1, "max_tokens") &&
+	    !cgtp_override_get(p->debug, 1, "max_completion_tokens")) {
+		snprintf(num, sizeof num, ",\"%s\":%d",
+		         strstr(p->url, "api.openai.com") ? "max_completion_tokens" : "max_tokens",
+		         p->max_tokens);
+		err = cgtp_buf_append_str(out, num);
+	}
+	snprintf(num, sizeof num, ",\"stream\":%s,\"messages\":[", p->streaming ? "true" : "false");
 	if (err == CGTP_OK)
 		err = cgtp_buf_append_str(out, num);
 	if (err == CGTP_OK && system && *system) {
@@ -168,6 +177,8 @@ static cgtp_err build_body(const cgtp_provider *p, const cgtp_chat_request *req,
 	}
 	if (err == CGTP_OK)
 		err = cgtp_buf_append_str(out, "]}");
+	if (err == CGTP_OK)
+		err = cgtp_override_body(p->debug, out);
 	return err;
 }
 
@@ -262,7 +273,11 @@ static void finish(struct reply *r, cgtp_err err, const cgtp_http_response *http
 static cgtp_err send_request(cgtp_provider *p, const cgtp_chat_request *req,
                              const cgtp_provider_callbacks *callbacks, cgtp_provider_result *res)
 {
-	const char *headers[3];
+	const char *builtin[3];
+	const char *headers[3 + CGTP_OVERRIDE_MAX];
+	char lines[CGTP_OVERRIDE_MAX][CGTP_HEADER_LINE];
+	cgtp_overrides *debug = NULL;
+	cgtp_buf record;
 	cgtp_http_response http;
 	struct reply r = { 0 };
 	cgtp_buf body;
@@ -276,6 +291,7 @@ static cgtp_err send_request(cgtp_provider *p, const cgtp_chat_request *req,
 	memset(&http, 0, sizeof http);
 	cgtp_buf_init(&body);
 	cgtp_buf_init(&auth);
+	cgtp_buf_init(&record);
 	r.callbacks = callbacks;
 	r.result = res;
 
@@ -283,6 +299,13 @@ static cgtp_err send_request(cgtp_provider *p, const cgtp_chat_request *req,
 	r.streaming = p->streaming;
 	url = dup_string(p->url);
 	err = url ? build_body(p, req, &body) : CGTP_ERR_NOMEM;
+	if (err == CGTP_OK && p->debug) {
+		debug = malloc(sizeof *debug);
+		if (debug)
+			*debug = *p->debug;
+		else
+			err = CGTP_ERR_NOMEM;
+	}
 	if (err == CGTP_OK && p->api_key) {
 		err = cgtp_buf_append_str(&auth, "authorization: Bearer ");
 		if (err == CGTP_OK)
@@ -296,15 +319,27 @@ static cgtp_err send_request(cgtp_provider *p, const cgtp_chat_request *req,
 			err = CGTP_ERR_NOMEM;
 	}
 	if (err == CGTP_OK) {
-		headers[0] = "content-type: application/json";
-		headers[1] = auth.len ? auth.data : NULL;
-		headers[2] = NULL;
+		builtin[0] = "content-type: application/json";
+		builtin[1] = auth.len ? auth.data : NULL;
+		builtin[2] = NULL;
+		cgtp_override_headers(debug, builtin, headers, lines);
+		if (debug)
+			(void)cgtp_debug_request(&record, url, headers, body.data, body.len);
 		err = cgtp_http_post(p->http, url, headers, body.data, body.len, on_data, &r,
 		                     callbacks->is_cancelled, callbacks->userdata, &http);
 		res->http_status = (int)http.status;
 		res->retry_after = http.retry_after;
 		finish(&r, err, &http);
 		err = res->code;
+		if (debug) {
+			(void)cgtp_debug_response(&record, http.status, http.headers, r.body.data,
+			                          r.body.len);
+			mtx_lock(&p->lock);
+			cgtp_buf_free(&p->exchange);
+			p->exchange = record;
+			cgtp_buf_init(&record);
+			mtx_unlock(&p->lock);
+		}
 	} else {
 		res->code = err;
 		snprintf(res->message, sizeof res->message, "Could not build the request");
@@ -315,6 +350,8 @@ static cgtp_err send_request(cgtp_provider *p, const cgtp_chat_request *req,
 	if (auth.data)
 		memset(auth.data, 0, auth.len);
 	cgtp_buf_free(&auth);
+	cgtp_buf_free(&record);
+	free(debug);
 	free(url);
 	return err;
 }
@@ -328,6 +365,75 @@ static cgtp_err set_thinking(cgtp_provider *p, int budget)
 {
 	(void)p;
 	return budget == 0 ? CGTP_OK : CGTP_ERR_UNSUPPORTED;
+}
+
+static cgtp_err set_debug(cgtp_provider *p, const cgtp_overrides *overrides)
+{
+	cgtp_overrides *copy = NULL;
+
+	if (overrides) {
+		copy = malloc(sizeof *copy);
+		if (!copy)
+			return CGTP_ERR_NOMEM;
+		*copy = *overrides;
+	}
+	mtx_lock(&p->lock);
+	free(p->debug);
+	p->debug = copy;
+	if (!copy)
+		cgtp_buf_free(&p->exchange);
+	mtx_unlock(&p->lock);
+	return CGTP_OK;
+}
+
+static cgtp_err describe_exchange(cgtp_provider *p, cgtp_buf *out)
+{
+	cgtp_err err = CGTP_ERR_NOT_FOUND;
+
+	mtx_lock(&p->lock);
+	if (p->exchange.len)
+		err = cgtp_buf_append(out, p->exchange.data, p->exchange.len);
+	mtx_unlock(&p->lock);
+	return err;
+}
+
+static cgtp_err list_models(cgtp_provider *p, cgtp_cancel_fn cancelled, void *cancel_data,
+                            cgtp_buf *out)
+{
+	const char *headers[2];
+	cgtp_buf auth;
+	char *url;
+	char *tail = NULL;
+	cgtp_err err = CGTP_OK;
+
+	cgtp_buf_init(&auth);
+	mtx_lock(&p->lock);
+	url = malloc(strlen(p->url) + 16);
+	if (url)
+		strcpy(url, p->url);
+	if (p->api_key) {
+		err = cgtp_buf_append_str(&auth, "authorization: Bearer ");
+		if (err == CGTP_OK)
+			err = cgtp_buf_append_str(&auth, p->api_key);
+	}
+	mtx_unlock(&p->lock);
+	if (url)
+		tail = strstr(url, "/chat/completions");
+	if (!url)
+		err = CGTP_ERR_NOMEM;
+	else if (err == CGTP_OK && !tail)
+		err = CGTP_ERR_UNSUPPORTED;
+	if (err == CGTP_OK) {
+		strcpy(tail, "/models");
+		headers[0] = auth.data;
+		headers[1] = NULL;
+		err = cgtp_http_list_ids(p->http, url, headers, cancelled, cancel_data, out);
+	}
+	if (auth.data)
+		memset(auth.data, 0, auth.len);
+	cgtp_buf_free(&auth);
+	free(url);
+	return err;
 }
 
 static cgtp_err module_init(cgtp_loader *host)
@@ -345,7 +451,10 @@ static const cgtp_provider_iface openai_iface = {
 	send_request,
 	cancel,
 	0,
-	set_thinking
+	set_thinking,
+	set_debug,
+	describe_exchange,
+	list_models
 };
 
 static const cgtp_module_info openai_info = {

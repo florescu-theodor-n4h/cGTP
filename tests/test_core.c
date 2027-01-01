@@ -14,6 +14,7 @@
 #include "api.h"
 #include "config.h"
 #include "conversation.h"
+#include "debug.h"
 #include "diff.h"
 #include "i18n.h"
 #include "match.h"
@@ -383,7 +384,7 @@ static void fake_cancel(cgtp_provider *p)
 }
 
 static const cgtp_provider_iface fake_iface = {
-	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel, 0, NULL
+	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel, 0, NULL, NULL, NULL, NULL
 };
 
 static cgtp_api_event *wait_event(cgtp_api *api)
@@ -668,6 +669,53 @@ static void test_diff(void)
 	cgtp_buf_free(&out);
 }
 
+static void test_debug(void)
+{
+	static cgtp_overrides o;
+	const char *builtin[] = { "x-api-key: secret", "accept: a/b", NULL };
+	const char *headers[2 + CGTP_OVERRIDE_MAX + 1];
+	static char lines[CGTP_OVERRIDE_MAX][CGTP_HEADER_LINE];
+	char why[160];
+	char fix[128];
+	cgtp_buf b;
+	cgtp_config cfg;
+
+	CHECK(cgtp_override_set(&o, 0, "Authorization", "x", why, sizeof why) != CGTP_OK);
+	CHECK(cgtp_override_set(&o, 0, "a", "b\r\nc: d", why, sizeof why) != CGTP_OK);
+	CHECK(cgtp_override_set(&o, 0, "a: b", "c", why, sizeof why) != CGTP_OK);
+	CHECK(cgtp_override_set(&o, 1, "system", "\"x\"", why, sizeof why) != CGTP_OK);
+	CHECK(cgtp_override_set(&o, 1, "mcp_servers", "[]", why, sizeof why) != CGTP_OK);
+	CHECK(cgtp_override_set(&o, 1, "top_k", "5,\"tools\":[]", why, sizeof why) != CGTP_OK);
+	CHECK(cgtp_override_set(&o, 0, "Accept", "c/d", why, sizeof why) == CGTP_OK);
+	CHECK(cgtp_override_set(&o, 1, "top_k", "5", why, sizeof why) == CGTP_OK);
+	CHECK(o.count == 2 && strcmp(cgtp_override_get(&o, 0, "ACCEPT"), "c/d") == 0);
+
+	cgtp_override_headers(&o, builtin, headers, lines);
+	CHECK(headers[0] == builtin[0] && strcmp(headers[1], "accept: c/d") == 0 && !headers[2]);
+
+	cgtp_buf_init(&b);
+	CHECK(cgtp_buf_append_str(&b, "{\"a\":1}") == CGTP_OK);
+	CHECK(cgtp_override_body(&o, &b) == CGTP_OK && strcmp(b.data, "{\"a\":1,\"top_k\":5}") == 0);
+	cgtp_buf_reset(&b);
+	CHECK(cgtp_debug_request(&b, "u", headers, "{}", 2) == CGTP_OK);
+	CHECK(strstr(b.data, "x-api-key: [redacted]") && !strstr(b.data, "secret"));
+
+	CHECK(cgtp_debug_suggest("top_k: nope", &o, fix, sizeof fix) &&
+	      strcmp(fix, "unset body top_k") == 0);
+	CHECK(cgtp_debug_suggest("max_tokens: 9000 > 8192, which is", NULL, fix, sizeof fix) &&
+	      strcmp(fix, "body max_tokens 8192") == 0);
+	CHECK(!cgtp_debug_suggest("overloaded", &o, fix, sizeof fix));
+
+	/* A saved line reads back as the same value. */
+	cgtp_buf_reset(&b);
+	CHECK(cgtp_debug_config_line(&b, 1, "metadata", "{\"k\":\"a\\\\b\"}") == CGTP_OK);
+	CHECK(cgtp_config_defaults(&cfg) == CGTP_OK);
+	CHECK(cgtp_config_parse(&cfg, b.data, b.len, why, sizeof why) == CGTP_OK);
+	CHECK(strcmp(cgtp_config_extra(&cfg, "debug.body.metadata"), "{\"k\":\"a\\\\b\"}") == 0);
+	cgtp_config_free(&cfg);
+	cgtp_buf_free(&b);
+}
+
 static void test_usage(void)
 {
 	cgtp_price p;
@@ -702,6 +750,7 @@ int main(void)
 	test_diff();
 	test_match();
 	test_usage();
+	test_debug();
 	test_message_roundtrip();
 	test_message_rejects_bad_json();
 	test_json_parse();

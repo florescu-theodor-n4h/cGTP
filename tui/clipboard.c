@@ -12,15 +12,17 @@
 #define OSC52_LIMIT 74000
 #define WL_COPY_TIMEOUT_MS 3000
 
-static cgtp_err wl_copy(const char *text, size_t len)
+static cgtp_err wl_copy_one(const char *text, size_t len, int primary)
 {
-	static const char *const argv[] = { "wl-copy", "--type", "text/plain;charset=utf-8", NULL };
+	static const char *const clipboard[] = { "wl-copy", "--type", "text/plain;charset=utf-8", NULL };
+	static const char *const selection[] = { "wl-copy", "--primary", "--type",
+	                                         "text/plain;charset=utf-8", NULL };
 	static const char *const keep[] = { "PATH", "HOME", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", NULL };
 	cgtp_spawn_options o = { 0 };
 	cgtp_run_result res;
 	cgtp_err err;
 
-	o.argv = argv;
+	o.argv = primary ? selection : clipboard;
 	o.search_path = 1;
 	o.env_keep = keep;
 	o.discard_output = 1;
@@ -30,7 +32,18 @@ static cgtp_err wl_copy(const char *text, size_t len)
 	return res.timed_out || res.exit_status != 0 ? CGTP_ERR_IO : CGTP_OK;
 }
 
-static cgtp_err osc52(const char *text, size_t len, int xterm)
+static cgtp_err wl_copy(const char *text, size_t len, unsigned targets)
+{
+	cgtp_err err = CGTP_OK;
+
+	if (targets & CGTP_SEL_CLIPBOARD)
+		err = wl_copy_one(text, len, 0);
+	if (err == CGTP_OK && (targets & CGTP_SEL_PRIMARY))
+		err = wl_copy_one(text, len, 1);
+	return err;
+}
+
+static cgtp_err osc52(const char *text, size_t len, int xterm, unsigned targets)
 {
 	static const char alphabet[] =
 		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -58,7 +71,16 @@ static cgtp_err osc52(const char *text, size_t len, int xterm)
 		b64[o++] = rem > 2 ? alphabet[v & 63] : '=';
 	}
 	b64[o] = '\0';
-	failed = printf(xterm ? "\033]52;pc;%s\033\\" : "\033]52;c;%s\a", b64) < 0 || fflush(stdout) != 0;
+	if (xterm) {
+		failed = printf("\033]52;%s;%s\033\\",
+		                targets == CGTP_SEL_CLIPBOARD ? "c" :
+		                targets == CGTP_SEL_PRIMARY ? "p" : "pc", b64) < 0;
+	} else {
+		/* Not every terminal reads two letters, so one sequence each. */
+		failed = ((targets & CGTP_SEL_CLIPBOARD) && printf("\033]52;c;%s\a", b64) < 0) ||
+		         ((targets & CGTP_SEL_PRIMARY) && printf("\033]52;p;%s\a", b64) < 0);
+	}
+	failed = fflush(stdout) != 0 || failed;
 	free(b64);
 	return failed ? CGTP_ERR_IO : CGTP_OK;
 }
@@ -68,6 +90,20 @@ void cgtp_clipboard_init(cgtp_clipboard *cb, const char *mode, const cgtp_clip_i
 	memset(cb, 0, sizeof *cb);
 	snprintf(cb->mode, sizeof cb->mode, "%s", mode ? mode : "auto");
 	cb->x11 = x11;
+	cb->targets = CGTP_SEL_CLIPBOARD | CGTP_SEL_PRIMARY;
+}
+
+void cgtp_clipboard_set_selection(cgtp_clipboard *cb, const char *name)
+{
+	cb->targets = name && strcmp(name, "primary") == 0 ? CGTP_SEL_PRIMARY :
+	              name && strcmp(name, "clipboard") == 0 ? CGTP_SEL_CLIPBOARD :
+	              CGTP_SEL_CLIPBOARD | CGTP_SEL_PRIMARY;
+}
+
+const char *cgtp_clipboard_selection(const cgtp_clipboard *cb)
+{
+	return cb->targets == CGTP_SEL_PRIMARY ? "primary" :
+	       cb->targets == CGTP_SEL_CLIPBOARD ? "clipboard" : "both";
 }
 
 void cgtp_clipboard_free(cgtp_clipboard *cb)
@@ -91,6 +127,7 @@ static cgtp_err sink_copy(cgtp_clipboard *cb, const char *text, size_t len)
 			return err;
 		}
 	}
+	cb->x11->set_targets(cb->sink, cb->targets);
 	return cb->x11->copy(cb->sink, text, len);
 }
 
@@ -104,7 +141,7 @@ cgtp_err cgtp_clipboard_copy(cgtp_clipboard *cb, const char *text, size_t len, c
 	if (!text || !used)
 		return CGTP_ERR_INVALID;
 	if (strcmp(cb->mode, "wayland") == 0 || (automatic && wayland && *wayland)) {
-		cgtp_err err = wl_copy(text, len);
+		cgtp_err err = wl_copy(text, len, cb->targets);
 
 		*used = "wl-copy";
 		if (err == CGTP_OK || !automatic)
@@ -119,5 +156,5 @@ cgtp_err cgtp_clipboard_copy(cgtp_clipboard *cb, const char *text, size_t len, c
 	}
 	xterm = strcmp(cb->mode, "xterm") == 0 || (automatic && getenv("XTERM_VERSION"));
 	*used = xterm ? "xterm" : "OSC 52";
-	return osc52(text, len, xterm);
+	return osc52(text, len, xterm, cb->targets);
 }
