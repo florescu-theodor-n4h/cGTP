@@ -162,6 +162,50 @@ cgtp_err cgtp_json_write_string(cgtp_buf *out, const char *text, size_t len)
 	return err;
 }
 
+cgtp_err cgtp_json_write(cgtp_buf *out, const cgtp_json *node)
+{
+	int object;
+	char num[40];
+	size_t i;
+	cgtp_err err;
+
+	if (!node)
+		return CGTP_ERR_INVALID;
+	switch (node->type) {
+	case CGTP_JSON_NULL:
+		return cgtp_buf_append_str(out, "null");
+	case CGTP_JSON_BOOL:
+		return cgtp_buf_append_str(out, node->boolean ? "true" : "false");
+	case CGTP_JSON_NUMBER:
+		/* Infinity cannot be represented; it only arises from overflow. */
+		if (node->num - node->num != 0)
+			return cgtp_buf_append_str(out, "null");
+		snprintf(num, sizeof num, "%.17g", node->num);
+		return cgtp_buf_append_str(out, num);
+	case CGTP_JSON_STRING:
+		return cgtp_json_write_string(out, node->str, node->str_len);
+	case CGTP_JSON_ARRAY:
+	case CGTP_JSON_OBJECT:
+		break;
+	}
+	object = node->type == CGTP_JSON_OBJECT;
+	err = cgtp_buf_append_str(out, object ? "{" : "[");
+	for (i = 0; err == CGTP_OK && i < node->count; i++) {
+		if (i > 0)
+			err = cgtp_buf_append_str(out, ",");
+		if (err == CGTP_OK && object) {
+			err = cgtp_json_write_string(out, node->keys[i], strlen(node->keys[i]));
+			if (err == CGTP_OK)
+				err = cgtp_buf_append_str(out, ":");
+		}
+		if (err == CGTP_OK)
+			err = cgtp_json_write(out, node->items[i]);
+	}
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(out, object ? "}" : "]");
+	return err;
+}
+
 /* ------------------------------------------------------------------ */
 /* Reader                                                             */
 /* ------------------------------------------------------------------ */

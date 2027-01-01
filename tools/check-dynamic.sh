@@ -52,7 +52,9 @@ require_needed "$build/src/libcgtp_storage.so" libsqlite3.so
 require_needed "$build/src/libcgtp_module.so" libltdl.so
 require_needed "$build/tui/cgtp_tui.so" libncursesw.so
 require_needed "$build/tui/cgtp_tui.so" libprettyprint.so
-require_needed "$build/providers/anthropic/cgtp_provider_anthropic.so" libcurl.so
+require_needed "$build/providers/anthropic/cgtp_provider_anthropic.so" libcgtp_http.so
+require_needed "$build/providers/libcgtp_http.so" libcurl.so
+require_needed "$build/providers/openai/cgtp_provider_openai.so" libcgtp_http.so
 require_needed "$build/providers/anthropic/cgtp_provider_anthropic.so" libcgtp_stream.so
 
 for so in $(find "$build" -name '*.so' -not -path '*.p/*'); do
@@ -60,7 +62,7 @@ for so in $(find "$build" -name '*.so' -not -path '*.p/*'); do
 done
 
 # 4. The application must not reference POSIX thread or dlopen entry points directly.
-for so in "$build"/src/*.so "$build"/tui/*.so "$build"/providers/anthropic/*.so "$exe"; do
+for so in "$build"/src/*.so "$build"/tui/*.so "$build"/providers/*.so "$build"/providers/*/*.so "$exe"; do
 	if nm -D --undefined-only "$so" 2>/dev/null | grep -Eq ' (pthread_create|dlopen)(@|$)'; then
 		report "$so uses pthread_create or dlopen directly"
 	fi

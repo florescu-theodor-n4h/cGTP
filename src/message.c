@@ -75,6 +75,46 @@ cgtp_err cgtp_message_append(cgtp_message *msg, const char *text, size_t len)
 	return CGTP_OK;
 }
 
+char *cgtp_message_splice(const cgtp_message *msg, size_t off, size_t len, const char *repl,
+                          size_t repl_len, size_t *out_len)
+{
+	size_t end;
+	size_t total;
+	char *out;
+
+	if (!msg || off > msg->len || len > msg->len - off)
+		return NULL;
+	end = off + len;
+	if (!repl) {
+		while (end < msg->len && (msg->text[end] == '\n' || msg->text[end] == '\r'))
+			end++;
+		if (end == msg->len) {
+			while (off > 0 && (msg->text[off - 1] == '\n' || msg->text[off - 1] == '\r'))
+				off--;
+		}
+		repl_len = 0;
+	}
+	total = off + repl_len + (msg->len - end);
+	out = malloc(total + 1);
+	if (!out)
+		return NULL;
+	memcpy(out, msg->text, off);
+	if (repl_len)
+		memcpy(out + off, repl, repl_len);
+	memcpy(out + off + repl_len, msg->text + end, msg->len - end);
+	out[total] = '\0';
+	*out_len = total;
+	return out;
+}
+
+void cgtp_message_take_text(cgtp_message *msg, char *text, size_t len)
+{
+	free(msg->text);
+	msg->text = text;
+	msg->len = len;
+	msg->cap = len + 1;
+}
+
 cgtp_err cgtp_message_to_json(const cgtp_message *msg, cgtp_buf *out)
 {
 	char num[32];

@@ -14,6 +14,7 @@
 #include "api.h"
 #include "config.h"
 #include "conversation.h"
+#include "i18n.h"
 #include "message.h"
 #include "module.h"
 #include "provider.h"
@@ -272,12 +273,12 @@ static void test_provider_interface(void)
 	cgtp_loader *loader = NULL;
 	cgtp_module *module = NULL;
 	const cgtp_provider_iface *iface;
-	cgtp_provider_config config = { NULL, "test-model", 128, "be brief", NULL, 1 };
+	cgtp_provider_config config = { NULL, "test-model", 128, "be brief", NULL, 1, 0 };
 	cgtp_provider *provider = NULL;
-	cgtp_chat_message message = { "user", "hello", 5 };
-	cgtp_chat_request request = { &message, 1, NULL };
+	cgtp_chat_message message = { "user", "hello", 5, NULL };
+	cgtp_chat_request request = { &message, 1, NULL, NULL, 0 };
 	struct sink sink = { 0, 0 };
-	cgtp_provider_callbacks callbacks = { &sink, on_text, NULL, is_cancelled_cb };
+	cgtp_provider_callbacks callbacks = { &sink, on_text, NULL, is_cancelled_cb, NULL, NULL };
 	cgtp_provider_result result;
 
 	CHECK(cgtp_loader_new(NULL, &loader) == CGTP_OK);
@@ -379,7 +380,7 @@ static void fake_cancel(cgtp_provider *p)
 }
 
 static const cgtp_provider_iface fake_iface = {
-	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel
+	"fake", fake_create, fake_destroy, fake_set, fake_set, fake_send, fake_cancel, 0, NULL
 };
 
 static cgtp_api_event *wait_event(cgtp_api *api)
@@ -401,7 +402,7 @@ static void test_api_worker(void)
 {
 	cgtp_provider *provider = NULL;
 	cgtp_api *api = NULL;
-	cgtp_chat_message msg = { "user", "world", 5 };
+	cgtp_chat_message msg = { "user", "world", 5, NULL };
 	cgtp_api_event *ev;
 	char text[64] = "";
 	unsigned gen = 0;
@@ -444,6 +445,83 @@ static void test_api_worker(void)
 /* ------------------------------------------------------------------ */
 /* Configuration and conversations                                    */
 /* ------------------------------------------------------------------ */
+
+static void test_i18n(void)
+{
+	static const char catalog[] =
+		"# test\nmsgid \"\"\nmsgstr \"header\"\n\n"
+		"msgid \"Hello %s\"\nmsgstr \"Salut %s\"\n\n"
+		"msgid \"Count %zu\"\nmsgstr \"Numar %d\"\n\n"
+		"msgid \"Name %s\"\nmsgstr \"Nume %s%n\"\n\n"
+		"msgid \"Plain\"\nmsgstr \"Simplu %\"\n\n"
+		"msgid \"\"\n\"Two \"\n\"lines\"\nmsgstr \"Doua \"\n\"randuri\\n\"\n";
+	const char *path = "cgtp-test-catalog.po";
+	size_t rejected = 0;
+	FILE *fp = fopen(path, "wb");
+
+	CHECK(fp && fwrite(catalog, 1, sizeof catalog - 1, fp) == sizeof catalog - 1);
+	if (fp)
+		fclose(fp);
+	CHECK(cgtp_i18n_same_formats("a %s %zu %%", "b %s %% %zu"));
+	CHECK(!cgtp_i18n_same_formats("%s", "%d"));
+	CHECK(!cgtp_i18n_same_formats("%s", "%s %s"));
+	CHECK(!cgtp_i18n_same_formats("%*d", "%*d"));
+	CHECK(cgtp_i18n_load(path, &rejected) == CGTP_OK);
+	CHECK(rejected == 3);
+	CHECK(strcmp(cgtp_tr("Hello %s"), "Salut %s") == 0);
+	CHECK(strcmp(cgtp_tr("Count %zu"), "Count %zu") == 0);
+	CHECK(strcmp(cgtp_tr("Name %s"), "Name %s") == 0);
+	CHECK(strcmp(cgtp_tr("Plain"), "Plain") == 0);
+	CHECK(strcmp(cgtp_tr("Two lines"), "Doua randuri\n") == 0);
+	CHECK(strcmp(cgtp_tr("unknown"), "unknown") == 0);
+	CHECK(cgtp_i18n_set_language("en", NULL) == CGTP_OK);
+	CHECK(strcmp(cgtp_tr("Hello %s"), "Hello %s") == 0);
+	remove(path);
+
+	/* The shipped catalog must load completely. */
+	if (getenv("CGTP_LOCALE_DIR")) {
+		CHECK(cgtp_i18n_set_language("ro", &rejected) == CGTP_OK && rejected == 0);
+		CHECK(strcmp(cgtp_tr("Nothing to copy"), "Nimic de copiat") == 0);
+		CHECK(strstr(cgtp_tr("%s\nNothing is lost: your message and the partial reply are saved. "
+		                     "Press Ctrl+R (or /retry) to continue the reply when the network "
+		                     "is back."), "Nu s-a pierdut") != NULL);
+		CHECK(cgtp_i18n_set_language("../../etc/passwd", NULL) == CGTP_OK);
+		cgtp_i18n_unload();
+	}
+}
+
+static void test_config_policy(void)
+{
+	cgtp_config cfg;
+	char err[256];
+	const char *text =
+		"system_prompt=Be nice.\n"
+		"tool_interp_python=/jail/python\n"
+		"mcp_brave=true\n"
+		"tool_modules=gpio\n"
+		"gpio.helper=/bin/x\n"
+		"policy.mode=restricted\n"
+		"policy.age_rating=13\n"
+		"policy.lock_model=true\n";
+
+	CHECK(cgtp_config_defaults(&cfg) == CGTP_OK);
+	CHECK(cgtp_config_parse(&cfg, text, strlen(text), err, sizeof err) == CGTP_OK);
+	CHECK(cfg.extra_count == 1 && cfg.policy_lock_model && cfg.policy_age == 13);
+	CHECK(cgtp_config_apply_policy(&cfg) == CGTP_OK);
+	CHECK(!cfg.tool_interp_python && !cfg.mcp_brave && !cfg.tool_modules && cfg.extra_count == 0);
+	CHECK(!cfg.allow_subtasks && cfg.session_tools);
+	CHECK(cfg.system_prompt && strstr(cfg.system_prompt, "teenager") &&
+	      strstr(cfg.system_prompt, "restricted") && strstr(cfg.system_prompt, "Be nice."));
+	CHECK(cfg.system_prompt && strstr(cfg.system_prompt, "Policy:") == cfg.system_prompt);
+	cgtp_config_free(&cfg);
+
+	CHECK(cgtp_config_defaults(&cfg) == CGTP_OK);
+	CHECK(cgtp_config_parse(&cfg, "policy.mode=lax\n", 16, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_parse(&cfg, "policy.nope=1\n", 14, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_parse(&cfg, "thinking_budget=500\n", 20, err, sizeof err) == CGTP_ERR_PARSE);
+	CHECK(cgtp_config_apply_policy(&cfg) == CGTP_OK && cfg.system_prompt == NULL);
+	cgtp_config_free(&cfg);
+}
 
 static void test_config_parse(void)
 {
@@ -524,6 +602,8 @@ int main(void)
 	test_provider_interface();
 	test_api_worker();
 	test_config_parse();
+	test_config_policy();
+	test_i18n();
 	test_conversation();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);

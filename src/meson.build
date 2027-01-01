@@ -25,6 +25,29 @@ stream_lib = shared_library('cgtp_stream', 'stream.c',
 
 stream_dep = declare_dependency(link_with: stream_lib, include_directories: inc)
 
+# The platform layer: the only libraries built against POSIX.
+posix_args = ['-D_XOPEN_SOURCE=700']
+
+process_lib = shared_library('cgtp_process', 'process.c',
+  c_args: posix_args,
+  include_directories: inc,
+  dependencies: [message_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+process_dep = declare_dependency(link_with: process_lib, include_directories: inc)
+
+sandbox_lib = shared_library('cgtp_sandbox', 'sandbox.c',
+  c_args: posix_args,
+  include_directories: inc,
+  dependencies: [message_dep, process_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+sandbox_dep = declare_dependency(link_with: sandbox_lib, include_directories: inc)
+
 api_lib = shared_library('cgtp_api', 'api.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, stream_dep],
@@ -42,6 +65,15 @@ config_lib = shared_library('cgtp_config', 'config.c',
   install_rpath: origin_rpath)
 
 config_dep = declare_dependency(link_with: config_lib, include_directories: inc)
+
+tools_lib = shared_library('cgtp_tools', 'tools.c', 'mcp.c',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep, process_dep, sandbox_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+tools_dep = declare_dependency(link_with: tools_lib, include_directories: inc)
 
 conversation_lib = shared_library('cgtp_conversation', 'conversation.c',
   include_directories: inc,
@@ -61,10 +93,38 @@ storage_lib = shared_library('cgtp_storage', 'storage.c',
 
 storage_dep = declare_dependency(link_with: storage_lib, include_directories: inc)
 
+export_lib = shared_library('cgtp_export', 'export.c',
+  include_directories: inc,
+  dependencies: [module_dep, conversation_dep, message_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+export_dep = declare_dependency(link_with: export_lib, include_directories: inc)
+
+session_lib = shared_library('cgtp_session', 'session.c',
+  include_directories: inc,
+  dependencies: [module_dep, message_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+session_dep = declare_dependency(link_with: session_lib, include_directories: inc)
+
+i18n_lib = shared_library('cgtp_i18n', 'i18n.c',
+  include_directories: inc,
+  dependencies: [module_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+i18n_dep = declare_dependency(link_with: i18n_lib, include_directories: inc)
+
 app_mod = shared_library('cgtp_app', 'app.c',
   name_prefix: '',
   include_directories: inc,
-  dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep, storage_dep],
+  dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep, storage_dep,
+    tools_dep, export_dep, session_dep, i18n_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

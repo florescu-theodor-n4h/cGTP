@@ -72,6 +72,7 @@ conf.set_quoted('CGTP_VERSION', meson.project_version())
 conf.set_quoted('CGTP_MODULE_DIR', get_option('prefix') / libdir_rel)
 conf.set_quoted('CGTP_LIBDIR_REL', libdir_rel)
 conf.set_quoted('CGTP_BINDIR_REL', get_option('bindir'))
+conf.set_quoted('CGTP_DATA_DIR', get_option('prefix') / get_option('datadir') / 'cgtp')
 build_config = configure_file(output: 'build_config.h', configuration: conf)
 
 inc = include_directories('.', 'src', 'tui', 'providers')
@@ -91,7 +92,8 @@ module_rpath = origin_rpath + (curl_libdir != '' ? ':' + curl_libdir : '')
 
 subdir('src')
 subdir('tui')
-subdir('providers/anthropic')
+subdir('providers')
+subdir('modules')
 subdir('data')
 
 if get_option('tests').enabled()

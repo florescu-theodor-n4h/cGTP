@@ -52,9 +52,15 @@ cgtp_err cgtp_config_defaults(cgtp_config *cfg)
 	cfg->max_tokens = CGTP_DEFAULT_MAX_TOKENS;
 	cfg->streaming = 1;
 	cfg->sidebar = 0;
+	cfg->tool_timeout = CGTP_DEFAULT_TOOL_TIMEOUT;
+	cfg->session_tools = 1;
+	cfg->allow_subtasks = 1;
 	if (set_string(&cfg->provider, "anthropic", 9) != CGTP_OK ||
 	    set_string(&cfg->model, CGTP_DEFAULT_MODEL, strlen(CGTP_DEFAULT_MODEL)) != CGTP_OK ||
-	    set_string(&cfg->theme, "dark", 4) != CGTP_OK) {
+	    set_string(&cfg->theme, "dark", 4) != CGTP_OK ||
+	    set_string(&cfg->clipboard, "auto", 4) != CGTP_OK ||
+	    set_string(&cfg->frontend, "tui", 3) != CGTP_OK ||
+	    set_string(&cfg->language, "auto", 4) != CGTP_OK) {
 		cgtp_config_free(cfg);
 		return CGTP_ERR_NOMEM;
 	}
@@ -73,6 +79,30 @@ void cgtp_config_free(cgtp_config *cfg)
 	free(cfg->base_url);
 	free(cfg->system_prompt);
 	free(cfg->database);
+	if (cfg->brave_api_key) {
+		memset(cfg->brave_api_key, 0, strlen(cfg->brave_api_key));
+		free(cfg->brave_api_key);
+	}
+	free(cfg->clipboard);
+	free(cfg->frontend);
+	free(cfg->language);
+	free(cfg->npx_path);
+	free(cfg->mcp_brave_package);
+	free(cfg->mcp_brave_tools);
+	free(cfg->tool_interp_python);
+	free(cfg->tool_interp_perl);
+	free(cfg->tool_shell);
+	free(cfg->tool_modules);
+	{
+		size_t i;
+
+		for (i = 0; i < cfg->extra_count; i++) {
+			free(cfg->extra_keys[i]);
+			free(cfg->extra_values[i]);
+		}
+	}
+	free(cfg->extra_keys);
+	free(cfg->extra_values);
 	memset(cfg, 0, sizeof *cfg);
 }
 
@@ -124,6 +154,206 @@ static int valid_name(const char *v, size_t n)
 			return 0;
 	}
 	return 1;
+}
+
+static int is_word(const char *v, size_t n, const char *word)
+{
+	return strlen(word) == n && strncmp(v, word, n) == 0;
+}
+
+static cgtp_err apply_tool_key(cgtp_config *cfg, const char *key, size_t klen, const char *val,
+                               size_t vlen, int line, char *errbuf, size_t errcap)
+{
+	char **field = NULL;
+	int absolute = 0;
+	int n;
+	int b;
+
+	if (is_word(key, klen, "clipboard")) {
+		if (!is_word(val, vlen, "auto") && !is_word(val, vlen, "osc52") &&
+		    !is_word(val, vlen, "xterm") && !is_word(val, vlen, "wayland") &&
+		    !is_word(val, vlen, "x11")) {
+			fail(errbuf, errcap, "clipboard must be auto, osc52, xterm, wayland or x11", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->clipboard, val, vlen);
+	}
+	if (is_word(key, klen, "language")) {
+		size_t i;
+
+		for (i = 0; i < vlen; i++) {
+			if (!((val[i] >= 'a' && val[i] <= 'z') || (val[i] >= 'A' && val[i] <= 'Z')))
+				break;
+		}
+		if (vlen == 0 || vlen > 10 || i != vlen) {
+			fail(errbuf, errcap, "language must be auto, en or a catalog name like ro", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->language, val, vlen);
+	}
+	if (is_word(key, klen, "frontend")) {
+		if (!is_word(val, vlen, "tui") && !is_word(val, vlen, "x11")) {
+			fail(errbuf, errcap, "frontend must be tui or x11", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return set_string(&cfg->frontend, val, vlen);
+	}
+	if (is_word(key, klen, "mcp_brave") || is_word(key, klen, "mcp_require_sandbox") ||
+	    is_word(key, klen, "session_tools")) {
+		if (parse_bool(val, vlen, &b) != 0) {
+			fail(errbuf, errcap, "expected true or false", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		if (is_word(key, klen, "mcp_brave"))
+			cfg->mcp_brave = b;
+		else if (is_word(key, klen, "session_tools"))
+			cfg->session_tools = b;
+		else
+			cfg->mcp_require_sandbox = b;
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "thinking_budget")) {
+		if (!(vlen == 1 && val[0] == '0') && (parse_tokens(val, vlen, &n) != 0 || n < 1024)) {
+			fail(errbuf, errcap, "thinking_budget must be 0 or 1024..200000 (and below max_tokens)",
+			     NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		cfg->thinking_budget = vlen == 1 && val[0] == '0' ? 0 : n;
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "tool_timeout")) {
+		if (parse_tokens(val, vlen, &n) != 0 || n > 3600) {
+			fail(errbuf, errcap, "tool_timeout must be between 1 and 3600 seconds", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		cfg->tool_timeout = n;
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "brave_api_key")) {
+		field = &cfg->brave_api_key;
+	} else if (is_word(key, klen, "npx_path")) {
+		field = &cfg->npx_path;
+	} else if (is_word(key, klen, "mcp_brave_package")) {
+		if (vlen > 0 && val[0] == '-') {
+			fail(errbuf, errcap, "mcp_brave_package must be a package name", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		field = &cfg->mcp_brave_package;
+	} else if (is_word(key, klen, "mcp_brave_tools")) {
+		field = &cfg->mcp_brave_tools;
+	} else if (is_word(key, klen, "tool_interp_python")) {
+		field = &cfg->tool_interp_python;
+		absolute = 1;
+	} else if (is_word(key, klen, "tool_interp_perl")) {
+		field = &cfg->tool_interp_perl;
+		absolute = 1;
+	} else if (is_word(key, klen, "tool_shell")) {
+		field = &cfg->tool_shell;
+		absolute = 1;
+	} else if (is_word(key, klen, "tool_modules")) {
+		field = &cfg->tool_modules;
+	} else {
+		return CGTP_ERR_NOT_FOUND;
+	}
+	if (absolute && vlen > 0 && val[0] != '/') {
+		fail(errbuf, errcap, "sandboxed launchers need an absolute path", NULL, line);
+		return CGTP_ERR_PARSE;
+	}
+	return set_string(field, val, vlen);
+}
+
+/*
+ * "<module>.<key>" settings belong to tool modules; they are kept verbatim
+ * (a later line replaces an earlier one) and checked by the module itself.
+ */
+static cgtp_err apply_module_key(cgtp_config *cfg, const char *key, size_t klen, const char *val,
+                                 size_t vlen, int line, char *errbuf, size_t errcap)
+{
+	const char *dot = memchr(key, '.', klen);
+	char **keys;
+	char **values;
+	char *k;
+	char *v;
+	size_t i;
+
+	if (!dot)
+		return CGTP_ERR_NOT_FOUND;
+	if (!valid_name(key, (size_t)(dot - key)) || dot + 1 == key + klen) {
+		fail(errbuf, errcap, "invalid module setting name", NULL, line);
+		return CGTP_ERR_PARSE;
+	}
+	v = dup_range(val, vlen);
+	if (!v)
+		return CGTP_ERR_NOMEM;
+	for (i = 0; i < cfg->extra_count; i++) {
+		if (strlen(cfg->extra_keys[i]) == klen && strncmp(cfg->extra_keys[i], key, klen) == 0) {
+			free(cfg->extra_values[i]);
+			cfg->extra_values[i] = v;
+			return CGTP_OK;
+		}
+	}
+	k = dup_range(key, klen);
+	keys = realloc(cfg->extra_keys, (cfg->extra_count + 1) * sizeof *keys);
+	if (keys)
+		cfg->extra_keys = keys;
+	values = realloc(cfg->extra_values, (cfg->extra_count + 1) * sizeof *values);
+	if (values)
+		cfg->extra_values = values;
+	if (!k || !keys || !values) {
+		free(k);
+		free(v);
+		return CGTP_ERR_NOMEM;
+	}
+	cfg->extra_keys[cfg->extra_count] = k;
+	cfg->extra_values[cfg->extra_count] = v;
+	cfg->extra_count++;
+	return CGTP_OK;
+}
+
+/* policy.<key> settings; everything else with a dot belongs to a module. */
+static cgtp_err apply_policy_key(cgtp_config *cfg, const char *key, size_t klen, const char *val,
+                                 size_t vlen, int line, char *errbuf, size_t errcap)
+{
+	int b;
+
+	if (klen < 7 || strncmp(key, "policy.", 7) != 0)
+		return CGTP_ERR_NOT_FOUND;
+	key += 7;
+	klen -= 7;
+	if (is_word(key, klen, "mode")) {
+		if (!is_word(val, vlen, "normal") && !is_word(val, vlen, "restricted")) {
+			fail(errbuf, errcap, "policy.mode must be normal or restricted", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		cfg->policy_restricted = is_word(val, vlen, "restricted");
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "age_rating")) {
+		if (is_word(val, vlen, "none"))
+			cfg->policy_age = 0;
+		else if (is_word(val, vlen, "all"))
+			cfg->policy_age = 1;
+		else if (is_word(val, vlen, "13") || is_word(val, vlen, "16") || is_word(val, vlen, "18"))
+			cfg->policy_age = (val[0] - '0') * 10 + (val[1] - '0');
+		else {
+			fail(errbuf, errcap, "policy.age_rating must be none, all, 13, 16 or 18", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		return CGTP_OK;
+	}
+	if (is_word(key, klen, "lock_model") || is_word(key, klen, "lock_thinking")) {
+		if (parse_bool(val, vlen, &b) != 0) {
+			fail(errbuf, errcap, "expected true or false", NULL, line);
+			return CGTP_ERR_PARSE;
+		}
+		if (is_word(key, klen, "lock_model"))
+			cfg->policy_lock_model = b;
+		else
+			cfg->policy_lock_thinking = b;
+		return CGTP_OK;
+	}
+	fail(errbuf, errcap, "unknown policy setting", NULL, line);
+	return CGTP_ERR_PARSE;
 }
 
 static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const char *val, size_t vlen,
@@ -182,6 +412,17 @@ static cgtp_err apply_key(cgtp_config *cfg, const char *key, size_t klen, const 
 	if (IS("database"))
 		return set_string(&cfg->database, val, vlen);
 #undef IS
+
+	{
+		cgtp_err err = apply_tool_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
+
+		if (err == CGTP_ERR_NOT_FOUND)
+			err = apply_policy_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
+		if (err == CGTP_ERR_NOT_FOUND)
+			err = apply_module_key(cfg, key, klen, val, vlen, line, errbuf, errcap);
+		if (err != CGTP_ERR_NOT_FOUND)
+			return err;
+	}
 
 	{
 		char name[64];
@@ -377,6 +618,66 @@ cgtp_err cgtp_config_load(cgtp_config *cfg, const char *path, char *errbuf, size
 	return err;
 }
 
+static void drop(char **field)
+{
+	free(*field);
+	*field = NULL;
+}
+
+cgtp_err cgtp_config_apply_policy(cgtp_config *cfg)
+{
+	static const char rules_all[] =
+		"Policy: the user may be a child. Keep every answer suitable for all ages: no violence "
+		"in detail, no sexual content, no profanity, no dangerous instructions. Encourage "
+		"asking a trusted adult for help with serious problems.";
+	static const char rules_13[] =
+		"Policy: the user may be a teenager (13+). Avoid sexual content, graphic violence and "
+		"instructions that could cause harm; point to trusted adults or professionals for "
+		"serious problems.";
+	static const char rules_16[] =
+		"Policy: the user may be 16 or older but not an adult. Avoid sexual content and "
+		"instructions that could cause harm.";
+	static const char rules_18[] =
+		"Policy: the user is an adult; normal content rules apply.";
+	static const char rules_restricted[] =
+		"Policy: this is a restricted installation. Do not try to run code, browse or control "
+		"devices; those tools are not available.";
+	const char *age = cfg->policy_age == 1 ? rules_all : cfg->policy_age == 13 ? rules_13 :
+	                  cfg->policy_age == 16 ? rules_16 : cfg->policy_age == 18 ? rules_18 : NULL;
+	size_t size;
+	char *prompt;
+
+	if (cfg->policy_restricted) {
+		cfg->mcp_brave = 0;
+		cfg->allow_subtasks = 0;
+		drop(&cfg->tool_interp_python);
+		drop(&cfg->tool_interp_perl);
+		drop(&cfg->tool_shell);
+		drop(&cfg->tool_modules);
+		/* Module settings stay inert without their modules. */
+		while (cfg->extra_count > 0) {
+			cfg->extra_count--;
+			free(cfg->extra_keys[cfg->extra_count]);
+			free(cfg->extra_values[cfg->extra_count]);
+		}
+	}
+	if (!age && !cfg->policy_restricted)
+		return CGTP_OK;
+	/* Policy rules come first so a configured prompt cannot override them. */
+	size = (age ? strlen(age) : 0) + sizeof rules_restricted + 4 +
+	       (cfg->system_prompt ? strlen(cfg->system_prompt) : 0);
+	prompt = malloc(size);
+	if (!prompt)
+		return CGTP_ERR_NOMEM;
+	snprintf(prompt, size, "%s%s%s%s%s", age ? age : "", age && cfg->policy_restricted ? "\n" : "",
+	         cfg->policy_restricted ? rules_restricted : "",
+	         cfg->system_prompt && *cfg->system_prompt ? "\n\n" : "",
+	         cfg->system_prompt ? cfg->system_prompt : "");
+	free(cfg->system_prompt);
+	cfg->system_prompt = prompt;
+	return CGTP_OK;
+}
+
 cgtp_err cgtp_config_apply_env(cgtp_config *cfg, char *errbuf, size_t errcap)
 {
 	const char *v;
@@ -384,21 +685,30 @@ cgtp_err cgtp_config_apply_env(cgtp_config *cfg, char *errbuf, size_t errcap)
 	static const struct {
 		const char *env;
 		const char *key;
+		const char *provider; /* NULL: applies to every provider */
 	} map[] = {
-		{ "CGTP_PROVIDER", "provider" },
-		{ "CGTP_MODEL", "model" },
-		{ "CGTP_MAX_TOKENS", "max_tokens" },
-		{ "CGTP_THEME", "theme" },
-		{ "CGTP_STREAMING", "streaming" },
-		{ "CGTP_DB", "database" },
-		{ "ANTHROPIC_BASE_URL", "base_url" },
-		{ "ANTHROPIC_API_KEY", "api_key" }
+		{ "CGTP_PROVIDER", "provider", NULL },
+		{ "CGTP_MODEL", "model", NULL },
+		{ "CGTP_MAX_TOKENS", "max_tokens", NULL },
+		{ "CGTP_THEME", "theme", NULL },
+		{ "CGTP_STREAMING", "streaming", NULL },
+		{ "CGTP_DB", "database", NULL },
+		{ "CGTP_FRONTEND", "frontend", NULL },
+		{ "CGTP_LANGUAGE", "language", NULL },
+		{ "ANTHROPIC_BASE_URL", "base_url", "anthropic" },
+		{ "ANTHROPIC_API_KEY", "api_key", "anthropic" },
+		{ "OPENAI_BASE_URL", "base_url", "openai" },
+		{ "OPENAI_API_KEY", "api_key", "openai" },
+		{ "BRAVE_API_KEY", "brave_api_key", NULL }
 	};
 	size_t i;
 
 	for (i = 0; i < sizeof map / sizeof map[0]; i++) {
 		cgtp_err err;
 
+		/* A key must never reach a server it was not issued for. */
+		if (map[i].provider && strcmp(cfg->provider, map[i].provider) != 0)
+			continue;
 		v = getenv(map[i].env);
 		if (!v || !*v)
 			continue;

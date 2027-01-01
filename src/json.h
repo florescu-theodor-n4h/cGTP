@@ -54,6 +54,9 @@ CGTP_API const char *cgtp_json_string(const cgtp_json *node, size_t *len);
 CGTP_API double cgtp_json_number(const cgtp_json *node);
 CGTP_API int cgtp_json_bool(const cgtp_json *node);
 
+/* Appends `node` as compact JSON. */
+CGTP_API cgtp_err cgtp_json_write(cgtp_buf *out, const cgtp_json *node);
+
 /* Appends `text` as a quoted JSON string; invalid UTF-8 becomes U+FFFD. */
 CGTP_API cgtp_err cgtp_json_write_string(cgtp_buf *out, const char *text, size_t len);
 

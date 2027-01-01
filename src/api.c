@@ -10,6 +10,8 @@
 
 #include "stream.h"
 
+#define MAX_TOOL_TURNS 12
+
 struct job {
 	cgtp_chat_message *messages;
 	size_t count;
@@ -30,12 +32,15 @@ struct cgtp_api {
 	int cancelled;
 	struct job *job;
 	cgtp_queue *events;
+	const cgtp_tool_host *tools;
+	int answer; /* -1 while an approval is pending */
 };
 
 struct cb_ctx {
 	cgtp_api *api;
 	unsigned generation;
 	cgtp_err failure;
+	char *turn; /* assistant content that asked for tools */
 };
 
 static void job_free(struct job *job)
@@ -47,6 +52,7 @@ static void job_free(struct job *job)
 	for (i = 0; i < job->count; i++) {
 		free((char *)job->messages[i].role);
 		free((char *)job->messages[i].text);
+		free((char *)job->messages[i].content_json);
 	}
 	free(job->messages);
 	free(job->system_prompt);
@@ -113,6 +119,13 @@ static void on_text(void *userdata, const char *text, size_t len)
 		ctx->failure = err;
 }
 
+static void on_thinking(void *userdata, const char *text, size_t len)
+{
+	struct cb_ctx *ctx = userdata;
+
+	(void)post_event(ctx->api, CGTP_API_EV_THINKING, ctx->generation, text, len, NULL);
+}
+
 static void on_notice(void *userdata, const char *message)
 {
 	struct cb_ctx *ctx = userdata;
@@ -131,6 +144,155 @@ static int on_is_cancelled(void *userdata)
 	return value;
 }
 
+static void on_tool_turn(void *userdata, const char *content_json, size_t len)
+{
+	struct cb_ctx *ctx = userdata;
+
+	free(ctx->turn);
+	ctx->turn = copy_bytes(content_json, len);
+	if (!ctx->turn && ctx->failure == CGTP_OK)
+		ctx->failure = CGTP_ERR_NOMEM;
+}
+
+static cgtp_err push_content(struct job *job, const char *role, char *content_json)
+{
+	cgtp_chat_message *m = realloc(job->messages, (job->count + 1) * sizeof *m);
+
+	if (!m) {
+		free(content_json);
+		return CGTP_ERR_NOMEM;
+	}
+	job->messages = m;
+	m += job->count;
+	memset(m, 0, sizeof *m);
+	m->role = copy_bytes(role, strlen(role));
+	m->content_json = content_json;
+	job->count++;
+	return m->role ? CGTP_OK : CGTP_ERR_NOMEM;
+}
+
+static cgtp_err ask_user(struct cb_ctx *ctx, const char *preview, int *allow)
+{
+	cgtp_api *api = ctx->api;
+	cgtp_err err;
+
+	mtx_lock(&api->lock);
+	api->answer = -1;
+	mtx_unlock(&api->lock);
+	err = post_event(api, CGTP_API_EV_APPROVAL, ctx->generation, preview, strlen(preview), NULL);
+	if (err != CGTP_OK)
+		return err;
+	mtx_lock(&api->lock);
+	while (api->answer < 0 && !api->cancelled)
+		cnd_wait(&api->wake, &api->lock);
+	*allow = api->answer == 1;
+	err = api->cancelled ? CGTP_ERR_CANCELLED : CGTP_OK;
+	mtx_unlock(&api->lock);
+	return err;
+}
+
+static cgtp_err run_tool(struct cb_ctx *ctx, const cgtp_json *use, cgtp_buf *results)
+{
+	const cgtp_tool_host *host = ctx->api->tools;
+	const char *id = cgtp_json_string(cgtp_json_get(use, "id"), NULL);
+	const char *name = cgtp_json_string(cgtp_json_get(use, "name"), NULL);
+	char *preview = NULL;
+	cgtp_buf input;
+	cgtp_buf output;
+	char line[160];
+	int is_error = 0;
+	int allow = 1;
+	cgtp_err err;
+
+	if (!id || !name)
+		return CGTP_ERR_PROTOCOL;
+	cgtp_buf_init(&input);
+	cgtp_buf_init(&output);
+	err = cgtp_json_write(&input, cgtp_json_get(use, "input"));
+	if (err == CGTP_OK) {
+		err = host->preview(host->self, name, input.data, &preview);
+		if (err == CGTP_ERR_PARSE) {
+			is_error = 1;
+			allow = 0;
+			err = cgtp_buf_append_str(&output, "Invalid tool input");
+		}
+	}
+	if (err == CGTP_OK && preview) {
+		err = ask_user(ctx, preview, &allow);
+		if (err == CGTP_OK && !allow) {
+			is_error = 1;
+			err = cgtp_buf_append_str(&output, "The user declined to run this");
+		}
+	}
+	if (err == CGTP_OK && allow) {
+		snprintf(line, sizeof line, "Using tool %.64s...", name);
+		on_notice(ctx, line);
+		err = host->call(host->self, name, input.data, on_is_cancelled, ctx, &output, &is_error);
+		if (err != CGTP_OK && err != CGTP_ERR_CANCELLED && err != CGTP_ERR_NOMEM) {
+			is_error = 1;
+			cgtp_buf_reset(&output);
+			snprintf(line, sizeof line, "Tool failed: %s", cgtp_strerror(err));
+			err = cgtp_buf_append_str(&output, line);
+		}
+	}
+	if (err == CGTP_OK && output.len == 0)
+		err = cgtp_buf_append_str(&output, "(no output)");
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(results, results->len > 1 ? "," : "");
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(results, "{\"type\":\"tool_result\",\"tool_use_id\":");
+	if (err == CGTP_OK)
+		err = cgtp_json_write_string(results, id, strlen(id));
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(results, ",\"content\":");
+	if (err == CGTP_OK)
+		err = cgtp_json_write_string(results, output.data, output.len);
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(results, is_error ? ",\"is_error\":true}" : "}");
+	free(preview);
+	cgtp_buf_free(&input);
+	cgtp_buf_free(&output);
+	return err;
+}
+
+/* Runs every tool the turn asked for and extends the conversation. */
+static cgtp_err run_tools(struct cb_ctx *ctx, struct job *job)
+{
+	cgtp_json *content = NULL;
+	cgtp_buf results;
+	size_t i;
+	size_t used = 0;
+	cgtp_err err;
+
+	err = cgtp_json_parse(ctx->turn, strlen(ctx->turn), &content);
+	if (err != CGTP_OK)
+		return CGTP_ERR_PROTOCOL;
+	cgtp_buf_init(&results);
+	err = cgtp_buf_append_str(&results, "[");
+	for (i = 0; err == CGTP_OK && i < cgtp_json_size(content); i++) {
+		const cgtp_json *block = cgtp_json_at(content, i);
+		const char *type = cgtp_json_string(cgtp_json_get(block, "type"), NULL);
+
+		if (type && strcmp(type, "tool_use") == 0) {
+			err = run_tool(ctx, block, &results);
+			used++;
+		}
+	}
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(&results, "]");
+	if (err == CGTP_OK && used == 0)
+		err = CGTP_ERR_PROTOCOL;
+	if (err == CGTP_OK) {
+		err = push_content(job, "assistant", ctx->turn);
+		ctx->turn = NULL;
+	}
+	if (err == CGTP_OK)
+		err = push_content(job, "user", cgtp_buf_steal(&results, NULL));
+	cgtp_buf_free(&results);
+	cgtp_json_free(content);
+	return err;
+}
+
 static void run_job(cgtp_api *api, struct job *job)
 {
 	cgtp_chat_request request;
@@ -138,25 +300,59 @@ static void run_job(cgtp_api *api, struct job *job)
 	cgtp_provider_callbacks callbacks;
 	struct cb_ctx ctx;
 	cgtp_err err;
+	long input_tokens = 0;
+	long output_tokens = 0;
+	int turn;
 
 	request.messages = job->messages;
 	request.count = job->count;
 	request.system_prompt = job->system_prompt;
+	request.tools = NULL;
+	request.tool_count = 0;
 	ctx.api = api;
 	ctx.generation = job->generation;
 	ctx.failure = CGTP_OK;
+	ctx.turn = NULL;
 	callbacks.userdata = &ctx;
 	callbacks.on_text = on_text;
 	callbacks.on_notice = on_notice;
 	callbacks.is_cancelled = on_is_cancelled;
+	callbacks.on_tool_turn = on_tool_turn;
+	callbacks.on_thinking = on_thinking;
 	memset(&result, 0, sizeof result);
 
-	err = api->iface->send(api->provider, &request, &callbacks, &result);
-	if (err == CGTP_OK && ctx.failure != CGTP_OK) {
-		err = ctx.failure;
-		snprintf(result.message, sizeof result.message, "Could not deliver the response: %s",
-		         cgtp_strerror(err));
+	if (api->tools && api->iface->supports_tools)
+		request.tools = api->tools->prepare(api->tools->self, on_is_cancelled, &ctx, on_notice, &ctx,
+		                                    &request.tool_count);
+
+	for (turn = 0;; turn++) {
+		err = api->iface->send(api->provider, &request, &callbacks, &result);
+		if (err == CGTP_OK && ctx.failure != CGTP_OK) {
+			err = ctx.failure;
+			snprintf(result.message, sizeof result.message, "Could not deliver the response: %s",
+			         cgtp_strerror(err));
+		}
+		input_tokens += result.input_tokens;
+		output_tokens += result.output_tokens;
+		if (err != CGTP_OK || !ctx.turn)
+			break;
+		if (turn >= MAX_TOOL_TURNS) {
+			on_notice(&ctx, "Stopped: too many tool calls in one reply");
+			break;
+		}
+		err = run_tools(&ctx, job);
+		if (err != CGTP_OK) {
+			snprintf(result.message, sizeof result.message, "Tool use failed: %s",
+			         cgtp_strerror(err));
+			break;
+		}
+		request.messages = job->messages;
+		request.count = job->count;
+		on_text(&ctx, "\n\n", 2);
 	}
+	free(ctx.turn);
+	result.input_tokens = input_tokens;
+	result.output_tokens = output_tokens;
 	result.code = err;
 
 	mtx_lock(&api->lock);
@@ -239,6 +435,7 @@ void cgtp_api_free(cgtp_api *api)
 	mtx_lock(&api->lock);
 	api->shutdown = 1;
 	api->cancelled = 1;
+	cnd_signal(&api->wake);
 	mtx_unlock(&api->lock);
 	api->iface->cancel(api->provider);
 	mtx_lock(&api->lock);
@@ -309,14 +506,33 @@ cgtp_err cgtp_api_submit(cgtp_api *api, const cgtp_chat_message *messages, size_
 	return CGTP_OK;
 }
 
+void cgtp_api_set_tools(cgtp_api *api, const cgtp_tool_host *host)
+{
+	mtx_lock(&api->lock);
+	api->tools = host;
+	mtx_unlock(&api->lock);
+}
+
+void cgtp_api_answer(cgtp_api *api, int allow)
+{
+	mtx_lock(&api->lock);
+	if (api->answer < 0) {
+		api->answer = allow != 0;
+		cnd_signal(&api->wake);
+	}
+	mtx_unlock(&api->lock);
+}
+
 void cgtp_api_cancel(cgtp_api *api)
 {
 	int busy;
 
 	mtx_lock(&api->lock);
 	busy = api->busy;
-	if (busy)
+	if (busy) {
 		api->cancelled = 1;
+		cnd_signal(&api->wake);
+	}
 	mtx_unlock(&api->lock);
 	if (busy)
 		api->iface->cancel(api->provider);

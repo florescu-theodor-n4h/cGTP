@@ -23,12 +23,13 @@
 #include <stddef.h>
 
 #include "module.h"
+#include "toolhost.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define CGTP_PROVIDER_IFACE_VERSION 1u
+#define CGTP_PROVIDER_IFACE_VERSION 3u
 
 typedef struct cgtp_provider cgtp_provider;
 
@@ -39,18 +40,23 @@ typedef struct cgtp_provider_config {
 	const char *system_prompt; /* may be NULL or empty */
 	const char *base_url;      /* NULL selects the provider default */
 	int streaming;             /* non-zero: use server-sent events */
+	int thinking_budget;       /* tokens for extended thinking, 0: off */
 } cgtp_provider_config;
 
 typedef struct cgtp_chat_message {
 	const char *role; /* "user" or "assistant" */
 	const char *text;
 	size_t len;
+	/* When set, a JSON array of content blocks sent instead of `text`. */
+	const char *content_json;
 } cgtp_chat_message;
 
 typedef struct cgtp_chat_request {
 	const cgtp_chat_message *messages;
 	size_t count;
 	const char *system_prompt; /* NULL: use the configured one */
+	const cgtp_tool_def *tools;
+	size_t tool_count;
 } cgtp_chat_request;
 
 typedef struct cgtp_provider_callbacks {
@@ -61,6 +67,12 @@ typedef struct cgtp_provider_callbacks {
 	void (*on_notice)(void *userdata, const char *message);
 	/* Returns non-zero once the user asked to stop this request. May be NULL. */
 	int (*is_cancelled)(void *userdata);
+	/* The model stopped to use tools: `content_json` is the complete
+	 * content array of its turn, to be replayed with the results. May be
+	 * NULL when the request offered no tools. */
+	void (*on_tool_turn)(void *userdata, const char *content_json, size_t len);
+	/* Incremental extended thinking text. May be NULL. */
+	void (*on_thinking)(void *userdata, const char *text, size_t len);
 } cgtp_provider_callbacks;
 
 typedef struct cgtp_provider_result {
@@ -82,6 +94,10 @@ typedef struct cgtp_provider_iface {
 	cgtp_err (*send)(cgtp_provider *provider, const cgtp_chat_request *request,
 	                 const cgtp_provider_callbacks *callbacks, cgtp_provider_result *result);
 	void (*cancel)(cgtp_provider *provider);
+	int supports_tools; /* handles request tools and on_tool_turn */
+	/* 0 turns thinking off; CGTP_ERR_UNSUPPORTED if the provider has none.
+	 * A provider may switch it off itself when the server rejects it. */
+	cgtp_err (*set_thinking)(cgtp_provider *provider, int budget);
 } cgtp_provider_iface;
 
 #ifdef __cplusplus

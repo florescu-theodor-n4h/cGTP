@@ -1,11 +1,13 @@
 # cgtp configuration (copy to ~/.cgtp.conf or point CGTP_CONFIG at it).
 # Lines starting with # or ; are comments. Unknown settings are rejected.
 
-# Provider module to load: "anthropic" loads cgtp_provider_anthropic.
+# Provider module to load: "anthropic" loads cgtp_provider_anthropic,
+# "openai" an OpenAI-compatible server such as Ollama (set model= and
+# base_url=, e.g. http://localhost:11434/v1/chat/completions).
 provider=anthropic
 
 # Model identifier and maximum number of tokens in a reply (1..200000).
-model=claude-sonnet-4-5
+model=claude-sonnet-5-5
 max_tokens=4096
 
 # Colour theme: dark or light.
@@ -29,3 +31,57 @@ sidebar=false
 # The API key is normally taken from the ANTHROPIC_API_KEY environment
 # variable, which always overrides this setting. Prefer the environment.
 # api_key=
+
+# Front end: tui (terminal) or x11 (Athena window, if built).
+# frontend=tui
+
+# Clipboard backend: auto, osc52, xterm, wayland (wl-copy) or x11.
+# clipboard=auto
+
+# ---------------------------------------------------------------------------
+# Tools. Everything below is off unless set; see README.md "Tools".
+# ---------------------------------------------------------------------------
+
+# Brave Search through its MCP server (needs Node.js and BRAVE_API_KEY in
+# the environment). Only the tools in the allow list are offered.
+# mcp_brave=true
+# npx_path=npx
+# mcp_brave_package=@brave/brave-search-mcp-server
+# mcp_brave_tools=brave_web_search,brave_news_search,brave_llm_context
+# Refuse the server unless it runs isolated (point npx_path into a jail).
+# mcp_require_sandbox=false
+
+# Sandboxed interpreters. Each path must sit next to an executable named
+# "sandbox" that answers "Sandbox enabled w/ <mechanism>" when run as
+# __sandbox__; cgtp verifies the jail before every run and asks you first.
+# tool_interp_python=/path/to/jail/python
+# tool_interp_perl=/path/to/jail/perl
+# tool_shell=/path/to/jail/sh
+
+# Time limit for one tool run, in seconds (1..3600).
+# tool_timeout=60
+
+# Extended thinking budget in tokens (0 = off, else 1024..max_tokens-1).
+# thinking_budget=0
+
+# Summary, alert, stop and subtask tools for the model.
+# session_tools=true
+
+# Optional tool modules and their settings (<module>.<key>=<value>).
+# tool_modules=gpio,ml
+# gpio.helper=/opt/hw/bridge
+# gpio.read_pins=17
+# gpio.write_pins=22:0-1
+# gpio.armed=false
+
+# ---------------------------------------------------------------------------
+# Policy for shared or family installations.
+# ---------------------------------------------------------------------------
+
+# restricted: no code, no browsing, no devices; only notices and alerts.
+# policy.mode=normal
+# Content rules added before the system prompt: none, all, 13, 16 or 18.
+# policy.age_rating=none
+# Keep /model and /think from changing the configured values.
+# policy.lock_model=false
+# policy.lock_thinking=false
