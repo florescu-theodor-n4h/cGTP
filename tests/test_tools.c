@@ -132,6 +132,31 @@ static void test_lazy_mcp(const char *npx)
 	defs = h->prepare(h->self, NULL, NULL, NULL, NULL, &count);
 	CHECK(count == 1 && !strstr(defs[0].description, "first use"));
 	cgtp_buf_free(&out);
+	{
+		/* A kept listing is offered without starting anything. */
+		char *catalog = cgtp_tools_take_catalog(t);
+		cgtp_tools *again = NULL;
+
+		CHECK(catalog && !cgtp_tools_take_catalog(t));
+		o.npx_path = "/nonexistent/npx";
+		o.brave_tools = NULL;
+		CHECK(cgtp_tools_new(&o, &again) == CGTP_OK && again);
+		if (again && catalog) {
+			free(catalog);
+			catalog = NULL;
+			o.brave_tools = "echo";
+			cgtp_tools_free(again);
+			CHECK(cgtp_tools_new(&o, &again) == CGTP_OK && again);
+			cgtp_tools_set_catalog(again,
+				"[{\"name\":\"echo\",\"description\":\"kept\",\"schema\":\"{}\"},"
+				"{\"name\":\"other\",\"description\":\"x\",\"schema\":\"{}\"}]");
+			h = cgtp_tools_host(again);
+			defs = h->prepare(h->self, NULL, NULL, NULL, NULL, &count);
+			CHECK(count == 1 && strcmp(defs[0].description, "kept") == 0);
+		}
+		free(catalog);
+		cgtp_tools_free(again);
+	}
 	cgtp_tools_free(t);
 }
 

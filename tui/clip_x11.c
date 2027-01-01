@@ -23,8 +23,10 @@ struct cgtp_clip_sink {
 	Window win;
 	Atom clipboard, targets, utf8, text, quit;
 	mtx_t lock;
-	char *data;
-	size_t len;
+	/* CLIPBOARD and PRIMARY keep their own text. */
+	char *data[2];
+	size_t len[2];
+	unsigned targets_mask;
 	thrd_t thread;
 };
 
@@ -52,11 +54,13 @@ static void answer(struct cgtp_clip_sink *s, const XSelectionRequestEvent *req)
 		                (unsigned char *)offered, 4);
 		ev.property = property;
 	} else if (req->target == s->utf8 || req->target == XA_STRING || req->target == s->text) {
+		int which = req->selection == XA_PRIMARY;
+
 		mtx_lock(&s->lock);
-		if (s->data) {
+		if (s->data[which]) {
 			XChangeProperty(s->dpy, req->requestor, property,
 			                req->target == XA_STRING ? XA_STRING : s->utf8, 8, PropModeReplace,
-			                (unsigned char *)s->data, (int)s->len);
+			                (unsigned char *)s->data[which], (int)s->len[which]);
 			ev.property = property;
 		}
 		mtx_unlock(&s->lock);
@@ -97,7 +101,8 @@ static void sink_close(struct cgtp_clip_sink *s)
 	XDestroyWindow(s->dpy, s->win);
 	XCloseDisplay(s->dpy);
 	mtx_destroy(&s->lock);
-	free(s->data);
+	free(s->data[0]);
+	free(s->data[1]);
 	free(s);
 }
 
@@ -122,6 +127,7 @@ static cgtp_err sink_open(struct cgtp_clip_sink **out)
 		free(s);
 		return CGTP_ERR_INTERNAL;
 	}
+	s->targets_mask = CGTP_SEL_CLIPBOARD | CGTP_SEL_PRIMARY;
 	s->win = XCreateSimpleWindow(s->dpy, DefaultRootWindow(s->dpy), 0, 0, 1, 1, 0, 0, 0);
 	s->clipboard = XInternAtom(s->dpy, "CLIPBOARD", False);
 	s->targets = XInternAtom(s->dpy, "TARGETS", False);
@@ -139,26 +145,39 @@ static cgtp_err sink_open(struct cgtp_clip_sink **out)
 	return CGTP_OK;
 }
 
+static void sink_set_targets(struct cgtp_clip_sink *s, unsigned targets)
+{
+	s->targets_mask = targets;
+}
+
 static cgtp_err sink_copy(struct cgtp_clip_sink *s, const char *text, size_t len)
 {
-	char *copy;
-	int owned;
+	Atom selection[2];
+	int owned = 1;
+	int i;
 
 	if (len > MAX_CLIP)
 		return CGTP_ERR_INVALID;
-	copy = malloc(len + 1);
-	if (!copy)
-		return CGTP_ERR_NOMEM;
-	memcpy(copy, text, len);
-	copy[len] = '\0';
-	mtx_lock(&s->lock);
-	free(s->data);
-	s->data = copy;
-	s->len = len;
-	mtx_unlock(&s->lock);
-	XSetSelectionOwner(s->dpy, s->clipboard, s->win, CurrentTime);
-	XSetSelectionOwner(s->dpy, XA_PRIMARY, s->win, CurrentTime);
-	owned = XGetSelectionOwner(s->dpy, s->clipboard) == s->win;
+	selection[0] = s->clipboard;
+	selection[1] = XA_PRIMARY;
+	for (i = 0; i < 2; i++) {
+		char *copy;
+
+		if (!(s->targets_mask & (i ? CGTP_SEL_PRIMARY : CGTP_SEL_CLIPBOARD)))
+			continue;
+		copy = malloc(len + 1);
+		if (!copy)
+			return CGTP_ERR_NOMEM;
+		memcpy(copy, text, len);
+		copy[len] = '\0';
+		mtx_lock(&s->lock);
+		free(s->data[i]);
+		s->data[i] = copy;
+		s->len[i] = len;
+		mtx_unlock(&s->lock);
+		XSetSelectionOwner(s->dpy, selection[i], s->win, CurrentTime);
+		owned = owned && XGetSelectionOwner(s->dpy, selection[i]) == s->win;
+	}
 	XFlush(s->dpy);
 	return owned ? CGTP_OK : CGTP_ERR_IO;
 }
@@ -167,7 +186,8 @@ static const cgtp_clip_iface x11_clip_iface = {
 	"X11",
 	sink_open,
 	sink_close,
-	sink_copy
+	sink_copy,
+	sink_set_targets
 };
 
 static const cgtp_module_info x11_clip_info = {

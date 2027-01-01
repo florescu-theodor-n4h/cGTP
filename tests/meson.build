@@ -9,7 +9,7 @@ test('render', test_render)
 test_core = executable('test_core', 'test_core.c',
   include_directories: inc,
   dependencies: [module_dep, message_dep, stream_dep, api_dep, config_dep, conversation_dep,
-    i18n_dep, match_dep, usage_dep, expand_dep])
+    i18n_dep, match_dep, usage_dep, expand_dep, debug_dep])
 
 provider_dir = fs.parent(anthropic_mod.full_path())
 
@@ -102,6 +102,31 @@ if python3.found() and bittyhttp_dep.found()
     args: [files('test_fleet.py'), cgtp_exe],
     env: {'PYTHONDONTWRITEBYTECODE': '1'},
     depends: [cgtp_exe, app_mod, web_mod, anthropic_mod, ide_mod, index_mod], timeout: 60)
+  test('sessions', python3,
+    args: [files('test_sessions.py'), cgtp_exe],
+    env: {'PYTHONDONTWRITEBYTECODE': '1'},
+    depends: [cgtp_exe, app_mod, web_mod, anthropic_mod, openai_mod], timeout: 90)
+  test('tui', python3,
+    args: [files('test_tui.py'), cgtp_exe],
+    env: {'PYTHONDONTWRITEBYTECODE': '1'},
+    depends: [cgtp_exe, app_mod, tui_mod, anthropic_mod], timeout: 90)
+  test('toolloop', python3,
+    args: [files('test_toolloop.py'), cgtp_exe],
+    env: {'PYTHONDONTWRITEBYTECODE': '1'},
+    depends: [cgtp_exe, app_mod, web_mod, anthropic_mod], timeout: 60)
+  test('debug', python3,
+    args: [files('test_debug.py'), cgtp_exe],
+    env: {'PYTHONDONTWRITEBYTECODE': '1'},
+    depends: [cgtp_exe, app_mod, web_mod, anthropic_mod], timeout: 60)
+endif
+
+if doldoc_found
+  test_doldoc = executable('test_doldoc', 'test_doldoc.c',
+    include_directories: inc,
+    dependencies: [module_dep, message_dep])
+  test('doldoc', find_program('sh'), args: [files('test_doldoc.sh'), test_doldoc],
+    env: {'CGTP_MODULE_PATH': fs.parent(doldoc_mod.full_path())},
+    depends: [doldoc_mod])
 endif
 
 if sh.found() and readelf.found()

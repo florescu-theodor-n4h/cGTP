@@ -43,6 +43,17 @@ usage_lib = shared_library('cgtp_usage', 'usage.c',
 
 usage_dep = declare_dependency(link_with: usage_lib, include_directories: inc)
 
+debug_lib = shared_library('cgtp_debug', 'debug.c',
+  include_directories: inc,
+  dependencies: [message_dep],
+  install: true,
+  install_dir: install_libdir,
+  install_rpath: origin_rpath)
+
+debug_dep = declare_dependency(link_with: debug_lib, include_directories: inc)
+
+subdir('agents')
+
 # Dependency graphs are written to C11; the project baseline stays C99.
 depgraph_lib = shared_library('cgtp_depgraph', 'depgraph.c',
   include_directories: inc,
@@ -157,11 +168,13 @@ i18n_lib = shared_library('cgtp_i18n', 'i18n.c',
 
 i18n_dep = declare_dependency(link_with: i18n_lib, include_directories: inc)
 
-app_mod = shared_library('cgtp_app', 'app.c', 'features.c', 'fleet.c',
+app_mod = shared_library('cgtp_app', 'app.c', 'features.c', 'fleet.c', 'debugcmd.c',
+  'providers.c', 'prompt.c', 'grant.c', 'helpers.c',
   name_prefix: '',
   include_directories: inc,
   dependencies: [module_dep, message_dep, api_dep, config_dep, conversation_dep, storage_dep,
-    tools_dep, export_dep, session_dep, i18n_dep, match_dep, usage_dep, expand_dep, sandbox_dep],
+    tools_dep, export_dep, session_dep, i18n_dep, match_dep, usage_dep, expand_dep, sandbox_dep,
+    debug_dep, agents_dep, process_dep],
   install: true,
   install_dir: install_libdir,
   install_rpath: origin_rpath)

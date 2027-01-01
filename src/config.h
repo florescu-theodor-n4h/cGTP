@@ -54,6 +54,8 @@ typedef struct cgtp_config {
 	char *tool_interp_python; /* sandboxed launchers, NULL: disabled */
 	char *tool_interp_perl;
 	char *tool_shell;
+	char *selection;          /* copy target, NULL: both */
+	int enterprise;           /* no warning about unattended spending */
 	int tool_timeout;         /* seconds */
 	int thinking_budget;      /* extended thinking tokens, 0: off */
 	int session_tools;        /* summary, alerts, stop and subtask tools */

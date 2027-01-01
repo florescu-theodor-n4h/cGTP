@@ -63,6 +63,13 @@ CGTP_API int cgtp_proc_isolated(cgtp_proc *proc);
 /* Stops this process as Ctrl+Z would (SIGTSTP); returns once resumed. */
 CGTP_API void cgtp_proc_suspend_self(void);
 
+/*
+ * Runs a program the user asked for on our own terminal and waits for it.
+ * Interrupt and quit reach it and not us. Only argv and the environment
+ * settings of `options` are used.
+ */
+CGTP_API cgtp_err cgtp_proc_foreground(const cgtp_spawn_options *options, int *exit_status);
+
 typedef struct cgtp_run_result {
 	int exit_status; /* exit code, or 128 + signal number */
 	int truncated;   /* output exceeded the limit and was cut */

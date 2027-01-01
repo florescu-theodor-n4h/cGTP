@@ -47,7 +47,23 @@ cgtp_tools_ide (module) ─────> libcgtp_expand, libcgtp_depgraph,
                                libcgtp_sandbox, libcgtp_process   [/ide]
 cgtp_tools_index (module) ───> libcgtp_expand, libcgtp_match,
                                libcgtp_process                    [/ide]
+cgtp_tools_doldoc (module) ──> libdoldoc (prebuilt), libcgtp_expand,
+                               libcgtp_sandbox                    [optional]
 cgtp_tui_web (module) ───────> libbittyhttp (subproject)          [optional]
+
+libcgtp_debug (request overrides, redaction, fixes; uses
+libcgtp_message) is linked by cgtp_app and both providers.
+libcgtp_agents (sub-agents, rubber duck; uses libcgtp_message and the
+provider contract) is linked by cgtp_app.
+
+cgtp_tools_coreutils ──> libcgtp_expand, libcgtp_sandbox,
+                         libcgtp_process, libpcre2-8        [/ide]
+cgtp_tools_lsp ────────> libcgtp_expand, libcgtp_sandbox,
+                         libcgtp_process                    [/ide]
+cgtp_tools_fetch ──────> libcurl                            [optional]
+cgtp_tools_remote ─────> libcgtp_sandbox, libcgtp_process   [optional]
+cgtp_tools_gdb ────────> libcgtp_sandbox, libcgtp_process   [optional]
+cgtp_provider_* ───────> also libcgtp_http for model lists
 
 cgtp_app also links libcgtp_match, libcgtp_usage and libcgtp_expand
 (which holds project.c and uses libcgtp_sandbox); libcgtp_api links
@@ -67,10 +83,10 @@ use:
 
 | Module | Loaded when | Interface (header) |
 | --- | --- | --- |
-| `cgtp_tui`, `cgtp_tui_x11` or `cgtp_tui_web` | always, by `frontend=` | `tui/tui.h` (version 4) |
-| `cgtp_provider_<name>` | always, by `provider=` | `providers/provider.h` (version 4) |
+| `cgtp_tui`, `cgtp_tui_x11` or `cgtp_tui_web` | always, by `frontend=` | `tui/tui.h` (version 5) |
+| `cgtp_provider_<name>` | always, by `provider=` | `providers/provider.h` (version 5) |
 | `cgtp_clip_x11` | `clipboard=x11`, or `auto` with `$DISPLAY`, terminal UI only | `tui/clipsink.h` |
-| `cgtp_tools_<name>` | listed in `tool_modules=`; `ide` and `index` on `/ide on` | `src/toolhost.h` (toolset) |
+| `cgtp_tools_<name>` | listed in `tool_modules=`; `ide`, `index`, `lsp` and `coreutils` on `/ide on` | `src/toolhost.h` (toolset) |
 | `cgtp_pictures` | the Pictures button of the X11 front end | `tui/pictures.h` |
 
 The app passes the clipboard interface to the terminal UI in
@@ -125,7 +141,8 @@ directly from application code.
 | Thread | Runs | Talks through |
 | --- | --- | --- |
 | UI (main) | app, front end, storage | API event queue, `cgtp_api_answer` |
-| API worker | provider `send`, tool calls, MCP server I/O | event queue (text, notices, tool calls, approvals) |
+| API worker (one per loaded provider) | provider `send`, tool calls, MCP server I/O | event queue (text, notices, tool calls, approvals) |
+| sub-agents | one thread per agent, joined on shutdown | `libcgtp_agents` lock; usage polled by the UI thread |
 | web server | BittyHTTP ticks and request handlers (`frontend=web`) | one mutex shared with the UI thread, never held while writing to a socket |
 | fleet workers | one API worker and provider instance per `/fleet` task | their own event queues, drained by the UI thread |
 | X11 clipboard watch | answers selection requests | its own display connection, a mutex |

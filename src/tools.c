@@ -10,8 +10,9 @@
 #include "mcp.h"
 #include "sandbox.h"
 
-#define MAX_DEFS 72
-#define MAX_EXTRA 8
+#define MAX_DEFS 128
+#define MAX_EXTRA 20
+#define MAX_CACHED 64
 #define OUTPUT_LIMIT 65536
 #define MCP_START_TIMEOUT_MS 120000
 
@@ -44,6 +45,12 @@ struct cgtp_tools {
 	/* Lazy start: names split from `allow`, offered before the server runs. */
 	int lazy;
 	char *names;
+	int listed; /* the allow list comes from the configuration */
+	cgtp_json *cached;
+	cgtp_tool_def known[MAX_CACHED]; /* point into `cached` */
+	size_t nknown;
+	char *catalog; /* fresh listing for the caller to keep */
+	int kept;      /* it was handed out */
 	cgtp_notice_fn notice;
 	void *notice_data;
 	cgtp_tool_def defs[MAX_DEFS];
@@ -155,6 +162,83 @@ static const cgtp_tool_host *owner_of(const cgtp_tools *t, const char *name)
 	return NULL;
 }
 
+/* Takes over a catalog of an earlier run; a damaged one is ignored. */
+static void load_catalog(cgtp_tools *t, const char *text)
+{
+	size_t i;
+
+	if (!text || cgtp_json_parse(text, strlen(text), &t->cached) != CGTP_OK)
+		return;
+	for (i = 0; i < cgtp_json_size(t->cached) && t->nknown < MAX_CACHED; i++) {
+		const cgtp_json *item = cgtp_json_at(t->cached, i);
+		cgtp_tool_def *d = &t->known[t->nknown];
+
+		d->name = cgtp_json_string(cgtp_json_get(item, "name"), NULL);
+		d->description = cgtp_json_string(cgtp_json_get(item, "description"), NULL);
+		d->schema_json = cgtp_json_string(cgtp_json_get(item, "schema"), NULL);
+		if (d->name && d->description && d->schema_json && interp_of(d->name) < 0 &&
+		    cgtp_mcp_allowed(t->allow, d->name))
+			t->nknown++;
+	}
+}
+
+static cgtp_err catalog_field(cgtp_buf *b, const char *prefix, const char *value)
+{
+	cgtp_err err = cgtp_buf_append_str(b, prefix);
+
+	return err == CGTP_OK ? cgtp_json_write_string(b, value, strlen(value)) : err;
+}
+
+static void save_catalog(cgtp_tools *t, const cgtp_tool_def *defs, size_t n)
+{
+	cgtp_buf b;
+	size_t i;
+	cgtp_err err;
+
+	if (!n)
+		return;
+	cgtp_buf_init(&b);
+	err = cgtp_buf_append_str(&b, "[");
+	for (i = 0; err == CGTP_OK && i < n; i++) {
+		err = catalog_field(&b, i ? ",{\"name\":" : "{\"name\":", defs[i].name);
+		if (err == CGTP_OK)
+			err = catalog_field(&b, ",\"description\":", defs[i].description);
+		if (err == CGTP_OK)
+			err = catalog_field(&b, ",\"schema\":", defs[i].schema_json);
+		if (err == CGTP_OK)
+			err = cgtp_buf_append_str(&b, "}");
+	}
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(&b, "]");
+	if (err == CGTP_OK) {
+		free(t->catalog);
+		t->catalog = cgtp_buf_steal(&b, NULL);
+	}
+	cgtp_buf_free(&b);
+}
+
+void cgtp_tools_set_catalog(cgtp_tools *t, const char *catalog)
+{
+	if (t && t->lazy && !t->cached)
+		load_catalog(t, catalog);
+}
+
+char *cgtp_tools_take_catalog(cgtp_tools *t)
+{
+	const cgtp_tool_def *remote;
+	char *catalog;
+	size_t n = 0;
+
+	if (!t || !t->mcp || t->kept)
+		return NULL;
+	remote = cgtp_mcp_tools(t->mcp, &n);
+	save_catalog(t, remote, n);
+	catalog = t->catalog;
+	t->catalog = NULL;
+	t->kept = catalog != NULL;
+	return catalog;
+}
+
 static size_t offer_stubs(cgtp_tools *t, size_t n)
 {
 	char *p = t->names;
@@ -204,8 +288,12 @@ static const cgtp_tool_def *prepare(void *self, cgtp_cancel_fn cancelled, void *
 	}
 	t->notice = notice;
 	t->notice_data = notice_data;
-	if (t->lazy && t->brave && t->brave_env && !t->mcp_failed && (!t->mcp || cgtp_mcp_dead(t->mcp))) {
-		n = offer_stubs(t, n);
+	if (t->lazy && t->brave && t->brave_env && !t->mcp_failed && (!t->mcp || cgtp_mcp_dead(t->mcp)) &&
+	    (t->nknown || t->listed)) {
+		for (i = 0; i < t->nknown && n < MAX_DEFS; i++)
+			t->defs[n++] = t->known[i];
+		if (!t->nknown)
+			n = offer_stubs(t, n);
 	} else {
 		start_mcp(t, cancelled, cancel_data, notice, notice_data);
 		remote = cgtp_mcp_tools(t->mcp, &nremote);
@@ -398,6 +486,7 @@ cgtp_err cgtp_tools_new(const cgtp_tools_options *cfg, cgtp_tools **out)
 		failed |= !t->brave_env;
 	}
 	t->lazy = cfg->lazy_mcp;
+	t->listed = cfg->brave_tools != NULL;
 	if (t->lazy && t->allow) {
 		t->names = dup_string(t->allow);
 		if (t->names) {
@@ -439,6 +528,8 @@ void cgtp_tools_free(cgtp_tools *t)
 	free(t->package);
 	free(t->allow);
 	free(t->names);
+	cgtp_json_free(t->cached);
+	free(t->catalog);
 	free(t);
 }
 

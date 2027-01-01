@@ -92,7 +92,12 @@ static size_t on_header(char *buffer, size_t size, size_t nitems, void *userdata
 	char *end;
 	long secs;
 	size_t i;
+	size_t used = strlen(t->response->headers);
 
+	if (n < sizeof t->response->headers - used && !memchr(buffer, '\0', n)) {
+		memcpy(t->response->headers + used, buffer, n);
+		t->response->headers[used + n] = '\0';
+	}
 	if (n <= len)
 		return n;
 	for (i = 0; i < len; i++) {
@@ -106,6 +111,59 @@ static size_t on_header(char *buffer, size_t size, size_t nitems, void *userdata
 	if (end != value && secs > 0 && secs < 86400)
 		t->response->retry_after = (int)secs;
 	return n;
+}
+
+#define MAX_LIST (1024u * 1024u)
+
+static int collect(void *userdata, long status, const char *data, size_t len)
+{
+	cgtp_buf *body = userdata;
+
+	(void)status;
+	return body->len + len > MAX_LIST || cgtp_buf_append(body, data, len) != CGTP_OK;
+}
+
+/* The ids reach the terminal and the config, so only plain ones pass. */
+static int plain_id(const char *id)
+{
+	static const char allowed[] =
+		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:/@";
+
+	return id && *id && strlen(id) < 128 && id[strspn(id, allowed)] == '\0';
+}
+
+cgtp_err cgtp_http_list_ids(cgtp_http *http, const char *url, const char *const *headers,
+                            cgtp_cancel_fn cancelled, void *cancel_data, cgtp_buf *out)
+{
+	cgtp_http_response response;
+	cgtp_json *root = NULL;
+	const cgtp_json *data;
+	cgtp_buf body;
+	cgtp_err err;
+	size_t i;
+
+	cgtp_buf_init(&body);
+	err = cgtp_http_post(http, url, headers, NULL, 0, collect, &body, cancelled, cancel_data,
+	                     &response);
+	if (err == CGTP_OK && response.status >= 400)
+		err = response.status == 401 || response.status == 403 ? CGTP_ERR_AUTH : CGTP_ERR_HTTP;
+	if (err == CGTP_OK)
+		err = cgtp_json_parse(body.data ? body.data : "", body.len, &root);
+	data = cgtp_json_get(root, "data");
+	if (err == CGTP_OK && cgtp_json_typeof(data) != CGTP_JSON_ARRAY)
+		err = CGTP_ERR_PROTOCOL;
+	for (i = 0; err == CGTP_OK && i < cgtp_json_size(data); i++) {
+		const char *id = cgtp_json_string(cgtp_json_get(cgtp_json_at(data, i), "id"), NULL);
+
+		if (!plain_id(id))
+			continue;
+		err = cgtp_buf_append_str(out, id);
+		if (err == CGTP_OK)
+			err = cgtp_buf_append_str(out, "\n");
+	}
+	cgtp_json_free(root);
+	cgtp_buf_free(&body);
+	return err;
 }
 
 cgtp_err cgtp_http_post(cgtp_http *http, const char *url, const char *const *headers,
@@ -126,7 +184,7 @@ cgtp_err cgtp_http_post(cgtp_http *http, const char *url, const char *const *hea
 	int pending;
 	size_t i;
 
-	if (!http || !url || !headers || !body || !on_data || !response)
+	if (!http || !url || !headers || !on_data || !response)
 		return CGTP_ERR_INVALID;
 	memset(response, 0, sizeof *response);
 	errbuf[0] = '\0';
@@ -152,9 +210,11 @@ cgtp_err cgtp_http_post(cgtp_http *http, const char *url, const char *const *hea
 	t.response = response;
 
 	curl_easy_setopt(easy, CURLOPT_URL, url);
-	curl_easy_setopt(easy, CURLOPT_POST, 1L);
-	curl_easy_setopt(easy, CURLOPT_POSTFIELDS, body);
-	curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)len);
+	if (body) {
+		curl_easy_setopt(easy, CURLOPT_POST, 1L);
+		curl_easy_setopt(easy, CURLOPT_POSTFIELDS, body);
+		curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)len);
+	}
 	curl_easy_setopt(easy, CURLOPT_HTTPHEADER, list);
 	curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, on_write);
 	curl_easy_setopt(easy, CURLOPT_WRITEDATA, &t);

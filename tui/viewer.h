@@ -9,6 +9,7 @@
 #define CGTP_TUI_VIEWER_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "common.h"
 #include "render.h"
@@ -27,6 +28,8 @@ typedef struct cgtp_viewer {
 	long scroll;
 } cgtp_viewer;
 
+/* Characters that must not reach the screen as they are. */
+CGTP_API int cgtp_viewer_unsafe(uint32_t cp);
 CGTP_API void cgtp_viewer_init(cgtp_viewer *v);
 CGTP_API void cgtp_viewer_free(cgtp_viewer *v);
 CGTP_API cgtp_err cgtp_viewer_set(cgtp_viewer *v, const char *title, const char *text, size_t len);

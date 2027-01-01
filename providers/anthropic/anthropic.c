@@ -29,6 +29,8 @@ struct cgtp_provider {
 	int max_tokens;
 	int streaming;
 	int thinking; /* budget in tokens, 0: off */
+	cgtp_overrides *debug; /* NULL: no overrides, nothing recorded */
+	cgtp_buf exchange;
 };
 
 struct send_ctx {
@@ -89,6 +91,38 @@ static void provider_free_strings(cgtp_provider *p)
 	free(p->model);
 	free(p->system_prompt);
 	free(p->base_url);
+	free(p->debug);
+	cgtp_buf_free(&p->exchange);
+}
+
+static cgtp_err anthropic_set_debug(cgtp_provider *p, const cgtp_overrides *overrides)
+{
+	cgtp_overrides *copy = NULL;
+
+	if (overrides) {
+		copy = malloc(sizeof *copy);
+		if (!copy)
+			return CGTP_ERR_NOMEM;
+		*copy = *overrides;
+	}
+	mtx_lock(&p->lock);
+	free(p->debug);
+	p->debug = copy;
+	if (!copy)
+		cgtp_buf_free(&p->exchange);
+	mtx_unlock(&p->lock);
+	return CGTP_OK;
+}
+
+static cgtp_err anthropic_describe(cgtp_provider *p, cgtp_buf *out)
+{
+	cgtp_err err = CGTP_ERR_NOT_FOUND;
+
+	mtx_lock(&p->lock);
+	if (p->exchange.len)
+		err = cgtp_buf_append(out, p->exchange.data, p->exchange.len);
+	mtx_unlock(&p->lock);
+	return err;
 }
 
 static cgtp_err anthropic_set_api_key(cgtp_provider *p, const char *api_key)
@@ -214,9 +248,54 @@ static int is_cancelled(const cgtp_provider_callbacks *callbacks)
 /* Request body                                                       */
 /* ------------------------------------------------------------------ */
 
+/* How a rejected request is reshaped before it is sent again. */
+struct shape {
+	int adaptive; /* the model sizes its own thinking */
+	int strip;    /* leave earlier thinking blocks out */
+	int follow;   /* no prefill: ask for the rest in a user message */
+};
+
+static int is_prefill(const cgtp_chat_request *req)
+{
+	return req->count > 0 && !req->messages[req->count - 1].content_json &&
+	       strcmp(req->messages[req->count - 1].role, "assistant") == 0;
+}
+
+static cgtp_err append_without_thinking(cgtp_buf *out, const char *content_json)
+{
+	cgtp_json *content = NULL;
+	size_t used = 0;
+	size_t i;
+	cgtp_err err = cgtp_json_parse(content_json, strlen(content_json), &content);
+
+	if (err != CGTP_OK)
+		return err;
+	if (cgtp_json_typeof(content) != CGTP_JSON_ARRAY) {
+		cgtp_json_free(content);
+		return cgtp_buf_append_str(out, content_json);
+	}
+	err = cgtp_buf_append_str(out, "[");
+	for (i = 0; err == CGTP_OK && i < cgtp_json_size(content); i++) {
+		const cgtp_json *block = cgtp_json_at(content, i);
+		const char *type = cgtp_json_string(cgtp_json_get(block, "type"), NULL);
+
+		if (type && (strcmp(type, "thinking") == 0 || strcmp(type, "redacted_thinking") == 0))
+			continue;
+		if (used++)
+			err = cgtp_buf_append_str(out, ",");
+		if (err == CGTP_OK)
+			err = cgtp_json_write(out, block);
+	}
+	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(out, "]");
+	cgtp_json_free(content);
+	return err;
+}
+
 static cgtp_err build_body(const char *model, int max_tokens, int streaming, int thinking,
-                           const char *system,
-                           const cgtp_chat_request *req, cgtp_buf *out)
+                           const struct shape *shape, const char *system,
+                           const cgtp_chat_request *req, const cgtp_overrides *debug,
+                           cgtp_buf *out)
 {
 	char num[32];
 	size_t i;
@@ -226,18 +305,23 @@ static cgtp_err build_body(const char *model, int max_tokens, int streaming, int
 	err = cgtp_buf_append_str(out, "{\"model\":");
 	if (err == CGTP_OK)
 		err = cgtp_json_write_string(out, model, strlen(model));
-	if (err == CGTP_OK) {
+	if (err == CGTP_OK && !cgtp_override_get(debug, 1, "max_tokens")) {
 		snprintf(num, sizeof num, ",\"max_tokens\":%d", max_tokens);
 		err = cgtp_buf_append_str(out, num);
 	}
 	if (err == CGTP_OK)
 		err = cgtp_buf_append_str(out, streaming ? ",\"stream\":true" : ",\"stream\":false");
-	/* The API wants at least 1024 thinking tokens, and fewer than max_tokens. */
-	if (err == CGTP_OK && thinking >= 1024 && thinking < max_tokens) {
+	/* The API wants at least 1024 thinking tokens, and fewer than max_tokens.
+	 * It refuses thinking on a reply that is prefilled. */
+	if (err == CGTP_OK && thinking >= 1024 && thinking < max_tokens &&
+	    !(is_prefill(req) && !shape->follow) && !cgtp_override_get(debug, 1, "thinking")) {
 		char think[96];
 
-		snprintf(think, sizeof think, ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":%d}",
-		         thinking);
+		if (shape->adaptive)
+			snprintf(think, sizeof think, ",\"thinking\":{\"type\":\"adaptive\"}");
+		else
+			snprintf(think, sizeof think,
+			         ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":%d}", thinking);
 		err = cgtp_buf_append_str(out, think);
 	}
 	if (err == CGTP_OK && system && *system) {
@@ -282,17 +366,25 @@ static cgtp_err build_body(const char *model, int max_tokens, int streaming, int
 			err = cgtp_json_write_string(out, m->role, strlen(m->role));
 		if (err == CGTP_OK)
 			err = cgtp_buf_append_str(out, ",\"content\":");
-		if (err == CGTP_OK && m->content_json)
+		if (err == CGTP_OK && m->content_json && shape->strip)
+			err = append_without_thinking(out, m->content_json);
+		else if (err == CGTP_OK && m->content_json)
 			err = cgtp_buf_append_str(out, m->content_json);
 		else if (err == CGTP_OK)
 			err = cgtp_json_write_string(out, m->text, m->len);
 		if (err == CGTP_OK)
 			err = cgtp_buf_append_str(out, "}");
 	}
+	if (err == CGTP_OK && shape->follow && is_prefill(req))
+		err = cgtp_buf_append_str(out, ",{\"role\":\"user\",\"content\":\"Continue your "
+		                               "previous reply exactly where it stopped, without "
+		                               "repeating anything.\"}");
 	if (err == CGTP_OK)
 		err = cgtp_buf_append_str(out, "]}");
 	if (err == CGTP_OK && used == 0)
 		err = CGTP_ERR_INVALID;
+	if (err == CGTP_OK)
+		err = cgtp_override_body(debug, out);
 	return err;
 }
 
@@ -528,12 +620,16 @@ static void sleep_cancellable(const cgtp_provider_callbacks *callbacks, int seco
 static cgtp_err attempt_once(cgtp_provider *p, const char *url, const char *api_key,
                              const cgtp_buf *body, int streaming, int with_tools,
                              const cgtp_provider_callbacks *callbacks,
-                             cgtp_provider_result *res, int *emitted_text)
+                             const cgtp_overrides *debug, cgtp_provider_result *res,
+                             int *emitted_text)
 {
 	struct send_ctx ctx;
 	char key_header[512];
 	char version_header[64];
-	const char *headers[5];
+	const char *builtin[5];
+	const char *headers[5 + CGTP_OVERRIDE_MAX];
+	char lines[CGTP_OVERRIDE_MAX][CGTP_HEADER_LINE];
+	cgtp_buf record;
 	cgtp_http_response response;
 	cgtp_err err;
 
@@ -564,11 +660,16 @@ static cgtp_err attempt_once(cgtp_provider *p, const char *url, const char *api_
 
 	snprintf(key_header, sizeof key_header, "x-api-key: %s", api_key);
 	snprintf(version_header, sizeof version_header, "anthropic-version: %s", CGTP_ANTHROPIC_VERSION);
-	headers[0] = key_header;
-	headers[1] = version_header;
-	headers[2] = "content-type: application/json";
-	headers[3] = streaming ? "accept: text/event-stream" : "accept: application/json";
-	headers[4] = NULL;
+	builtin[0] = key_header;
+	builtin[1] = version_header;
+	builtin[2] = "content-type: application/json";
+	builtin[3] = streaming ? "accept: text/event-stream" : "accept: application/json";
+	builtin[4] = NULL;
+	cgtp_override_headers(debug, builtin, headers, lines);
+	cgtp_buf_init(&record);
+	/* The record is a convenience: running out of memory only loses it. */
+	if (debug)
+		(void)cgtp_debug_request(&record, url, headers, body->data, body->len);
 	err = cgtp_http_post(p->http, url, headers, body->data, body->len, on_data, &ctx,
 	                     callbacks->is_cancelled, callbacks->userdata, &response);
 	memset(key_header, 0, sizeof key_header);
@@ -576,6 +677,14 @@ static cgtp_err attempt_once(cgtp_provider *p, const char *url, const char *api_
 	res->http_status = (int)response.status;
 	res->retry_after = response.retry_after;
 	*emitted_text = ctx.emitted_text;
+	if (debug) {
+		(void)cgtp_debug_response(&record, response.status, response.headers, ctx.body.data,
+		                          ctx.body.len);
+		mtx_lock(&p->lock);
+		cgtp_buf_free(&p->exchange);
+		p->exchange = record;
+		mtx_unlock(&p->lock);
+	}
 
 	if (err == CGTP_ERR_CANCELLED) {
 		res->code = CGTP_ERR_CANCELLED;
@@ -628,9 +737,12 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 	char *model = NULL;
 	char *url = NULL;
 	char *system = NULL;
+	cgtp_overrides *debug = NULL;
+	int debug_lost = 0;
 	int max_tokens;
 	int streaming;
 	int thinking;
+	struct shape shape = { 0, 0, 0 };
 	cgtp_buf body;
 	cgtp_err err;
 	int attempt;
@@ -650,9 +762,19 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 	max_tokens = p->max_tokens;
 	streaming = p->streaming;
 	thinking = p->thinking;
+	if (p->debug) {
+		debug = malloc(sizeof *debug);
+		if (debug)
+			*debug = *p->debug;
+		else
+			debug_lost = 1;
+	}
 	mtx_unlock(&p->lock);
+	/* An overridden value is the user's own; never "fix" it by retrying. */
+	if (cgtp_override_get(debug, 1, "thinking"))
+		thinking = 0;
 
-	if (!model || !url) {
+	if (!model || !url || debug_lost) {
 		err = CGTP_ERR_NOMEM;
 		set_message(res, "Out of memory", NULL, NULL);
 		goto out;
@@ -663,7 +785,7 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 		            NULL, NULL);
 		goto out;
 	}
-	err = build_body(model, max_tokens, streaming, thinking, system, req, &body);
+	err = build_body(model, max_tokens, streaming, thinking, &shape, system, req, debug, &body);
 	if (err != CGTP_OK) {
 		set_message(res, err == CGTP_ERR_INVALID ? "There is no message to send" :
 		            "Could not build the request", NULL, NULL);
@@ -677,7 +799,8 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 			break;
 		}
 		err = attempt_once(p, url, api_key, &body, streaming,
-		                   req->tool_count > 0 && callbacks->on_tool_turn != NULL, callbacks, res, &emitted);
+		                   req->tool_count > 0 && callbacks->on_tool_turn != NULL, callbacks, debug,
+		                   res, &emitted);
 		/* Before any text arrived a retry loses nothing; chat requests have no side effects. */
 		if ((err == CGTP_ERR_RATE_LIMIT || err == CGTP_ERR_NETWORK) && !emitted &&
 		    attempt < CGTP_ANTHROPIC_MAX_RETRIES) {
@@ -695,22 +818,39 @@ static cgtp_err anthropic_send(cgtp_provider *p, const cgtp_chat_request *req,
 			sleep_cancellable(callbacks, wait);
 			continue;
 		}
-		/* Thinking is optional: a model or account without it must not block chat. */
-		if (err == CGTP_ERR_HTTP && res->http_status == 400 && thinking && !emitted) {
-			char notice[700];
+		if (err == CGTP_ERR_HTTP && res->http_status == 400 && !emitted) {
+			if (!shape.follow && is_prefill(req) &&
+			    (strstr(res->message, "prefill") || strstr(res->message, "end with a user"))) {
+				shape.follow = 1;
+			} else if (!shape.strip && (strstr(res->message, "signature") ||
+			                            strstr(res->message, "redacted_thinking"))) {
+				/* A block the server no longer accepts, e.g. after its model or tools
+				 * changed. Without it the turn cannot think either. */
+				shape.strip = 1;
+				thinking = 0;
+			} else if (thinking && !shape.adaptive && strstr(res->message, "adaptive")) {
+				shape.adaptive = 1;
+			} else if (thinking && strstr(res->message, "thinking")) {
+				char notice[700];
 
-			thinking = 0;
-			mtx_lock(&p->lock);
-			p->thinking = 0;
-			mtx_unlock(&p->lock);
-			if (callbacks->on_notice) {
-				snprintf(notice, sizeof notice,
-				         "Extended thinking was rejected and is now off (/think on to retry). %s",
-				         res->message);
-				callbacks->on_notice(callbacks->userdata, notice);
+				/* Thinking is optional: a model without it must not block chat. */
+				thinking = 0;
+				shape.strip = 1;
+				mtx_lock(&p->lock);
+				p->thinking = 0;
+				mtx_unlock(&p->lock);
+				if (callbacks->on_notice) {
+					snprintf(notice, sizeof notice,
+					         "Extended thinking was rejected and is now off (/think on to "
+					         "retry). %s", res->message);
+					callbacks->on_notice(callbacks->userdata, notice);
+				}
+			} else {
+				break;
 			}
 			cgtp_buf_reset(&body);
-			err = build_body(model, max_tokens, streaming, 0, system, req, &body);
+			err = build_body(model, max_tokens, streaming, thinking, &shape, system, req, debug,
+			                 &body);
 			if (err != CGTP_OK)
 				break;
 			continue;
@@ -728,12 +868,48 @@ out:
 	free(model);
 	free(url);
 	free(system);
+	free(debug);
 	return err;
 }
 
 /* ------------------------------------------------------------------ */
 /* Module                                                             */
 /* ------------------------------------------------------------------ */
+
+static cgtp_err anthropic_list_models(cgtp_provider *p, cgtp_cancel_fn cancelled,
+                                      void *cancel_data, cgtp_buf *out)
+{
+	char key_header[512];
+	char version_header[64];
+	const char *headers[3];
+	char *url;
+	char *tail;
+	cgtp_err err;
+
+	mtx_lock(&p->lock);
+	url = p->api_key ? malloc(strlen(p->base_url) + 32) : NULL;
+	if (url) {
+		strcpy(url, p->base_url);
+		snprintf(key_header, sizeof key_header, "x-api-key: %s", p->api_key);
+	}
+	err = p->api_key ? (url ? CGTP_OK : CGTP_ERR_NOMEM) : CGTP_ERR_AUTH;
+	mtx_unlock(&p->lock);
+	if (err != CGTP_OK)
+		return err;
+	tail = strstr(url, "/messages");
+	if (tail)
+		strcpy(tail, "/models?limit=100");
+	snprintf(version_header, sizeof version_header, "anthropic-version: %s",
+	         CGTP_ANTHROPIC_VERSION);
+	headers[0] = key_header;
+	headers[1] = version_header;
+	headers[2] = NULL;
+	err = tail ? cgtp_http_list_ids(p->http, url, headers, cancelled, cancel_data, out) :
+	             CGTP_ERR_UNSUPPORTED;
+	memset(key_header, 0, sizeof key_header);
+	free(url);
+	return err;
+}
 
 static cgtp_err anthropic_init(cgtp_loader *host)
 {
@@ -755,7 +931,10 @@ static const cgtp_provider_iface anthropic_iface = {
 	anthropic_send,
 	anthropic_cancel,
 	1,
-	anthropic_set_thinking
+	anthropic_set_thinking,
+	anthropic_set_debug,
+	anthropic_describe,
+	anthropic_list_models
 };
 
 static const cgtp_module_info anthropic_info = {

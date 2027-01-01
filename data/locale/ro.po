@@ -24,8 +24,8 @@ msgstr "Ctrl+Y        copiază ultimul bloc de cod"
 msgid "PgUp / PgDn   scroll history"
 msgstr "PgUp / PgDn   derulează istoricul"
 
-msgid "Esc           stop generation / select blocks (vim keys)"
-msgstr "Esc           oprește răspunsul / selectează blocuri (taste vim)"
+msgid "Esc           select blocks (vim keys)"
+msgstr "Esc           selectează blocuri (taste vim)"
 
 msgid ": and /       commands and search in normal mode"
 msgstr ": și /        comenzi și căutare în modul normal"
@@ -36,23 +36,125 @@ msgstr "Ctrl+C        oprește răspunsul sau ieși"
 msgid "Ctrl+R        retry, or resume a cut-off reply"
 msgstr "Ctrl+R        reîncearcă sau continuă un răspuns întrerupt"
 
-msgid "/help         more commands"
-msgstr "/help         mai multe comenzi"
+msgid "F1            help: keys and commands"
+msgstr "F1            ajutor: taste și comenzi"
 
-msgid "generating  Esc to stop"
-msgstr "se generează  Esc oprește"
+msgid "generating  Ctrl+C to stop"
+msgstr "se generează  Ctrl+C oprește"
 
 msgid "EDIT  Enter save  Esc cancel"
 msgstr "EDITARE  Enter salvează  Esc renunță"
 
-msgid "j/k Space pin Enter view e dd y : /"
-msgstr "j/k Spațiu fixează Enter vezi e dd y : /"
+msgid "j/k V select e dd y Enter ? help"
+msgstr "j/k V selectează e dd y Enter ? ajutor"
+
+msgid "VISUAL  j/k extend  y copy  d delete"
+msgstr "VIZUAL  j/k extinde  y copiază  d șterge"
+
+msgid "Press Enter to return"
+msgstr "Apasă Enter pentru a reveni"
 
 msgid "CHATS  Enter open  or just type"
 msgstr "CONVERSAȚII  Enter deschide  sau scrie direct"
 
-msgid "Enter send  Alt+Enter newline  Ctrl+B chats"
-msgstr "Enter trimite  Alt+Enter rând nou  Ctrl+B conversații"
+msgid "Enter send  Ctrl+P commands  Ctrl+B chats"
+msgstr "Enter trimite  Ctrl+P comenzi  Ctrl+B conversații"
+
+msgid "Enter send  Ctrl+P commands  Ctrl+G clear"
+msgstr "Enter trimite  Ctrl+P comenzi  Ctrl+G golește"
+
+msgid "Ctrl+P        command palette"
+msgstr "Ctrl+P        paleta de comenzi"
+
+msgid "Ctrl+G        clear the prompt (Ctrl+_ undoes)"
+msgstr "Ctrl+G        golește mesajul (Ctrl+_ anulează)"
+
+msgid "Copy prompt"
+msgstr "Copiază mesajul"
+
+msgid "Copy and clear"
+msgstr "Copiază și golește"
+
+msgid "Clear prompt  Ctrl+G"
+msgstr "Golește mesajul  Ctrl+G"
+
+msgid "Copy to: %s"
+msgstr "Copiază în: %s"
+
+msgid "Command palette  Ctrl+P"
+msgstr "Paleta de comenzi  Ctrl+P"
+
+msgid "Run a command (:)"
+msgstr "Rulează o comandă (:)"
+
+msgid "Help"
+msgstr "Ajutor"
+
+msgid "Empty the prompt; Ctrl+_ brings it back"
+msgstr "Golește mesajul; Ctrl+_ îl aduce înapoi"
+
+msgid "Copy the selection or the whole prompt"
+msgstr "Copiază selecția sau tot mesajul"
+
+msgid "Cycle primary, clipboard, both"
+msgstr "Alternează primary, clipboard, ambele"
+
+msgid " Commands> "
+msgstr " Comenzi> "
+
+msgid " No match: Enter runs it as typed"
+msgstr " Nimic potrivit: Enter o rulează așa cum e scrisă"
+
+msgid " y yes    n no (Esc)"
+msgstr " y da    n nu (Esc)"
+
+msgid " Copy view   %zu range(s) collected"
+msgstr " Vedere de copiere   fragmente adunate: %zu"
+
+msgid "-- INSERT --   Esc done"
+msgstr "-- INSERARE --   Esc termină"
+
+msgid "v/V or drag select  y copy  s save  i o edit  dd cc  u undo  z reset  q close"
+msgstr "v/V sau mouse selectează  y copiază  s salvează  i o editează  dd cc  u anulează  z resetează  q închide"
+
+msgid "Out of memory"
+msgstr "Memorie insuficientă"
+
+msgid "Nothing selected"
+msgstr "Nimic selectat"
+
+msgid "Nothing to undo"
+msgstr "Nimic de anulat"
+
+msgid "Fullscreen needs an xterm-like terminal"
+msgstr "Ecranul complet cere un terminal de tip xterm"
+
+msgid "Prompt cleared, Ctrl+_ restores it"
+msgstr "Mesaj golit, Ctrl+_ îl readuce"
+
+msgid "Copying to: %s"
+msgstr "Se copiază în: %s"
+
+msgid "Yes"
+msgstr "Da"
+
+msgid "No"
+msgstr "Nu"
+
+msgid "idle"
+msgstr "în repaus"
+
+msgid "working"
+msgstr "lucrează"
+
+msgid "waiting"
+msgstr "așteaptă"
+
+msgid "done"
+msgstr "gata"
+
+msgid "failed"
+msgstr "eșuat"
 
 msgid "y run   n/Esc deny   j/k scroll   (%zu lines)"
 msgstr "y rulează   n/Esc refuză   j/k derulează   (%zu rânduri)"
@@ -69,8 +171,8 @@ msgstr "Nimic de copiat"
 msgid "Copied %zu bytes (%s)"
 msgstr "Am copiat %zu octeți (%s)"
 
-msgid "Still generating, press Esc to stop"
-msgstr "Încă se generează, apasă Esc pentru a opri"
+msgid "Still generating, press Ctrl+C to stop"
+msgstr "Încă se generează, apasă Ctrl+C pentru a opri"
 
 msgid "Press d again to delete this block"
 msgstr "Apasă din nou d pentru a șterge blocul"
@@ -112,8 +214,8 @@ msgstr "Am salvat %zu octeți în %s"
 msgid "%s already exists. Add ! to overwrite it (:w! FILE)."
 msgstr "%s există deja. Adaugă ! pentru a-l suprascrie (:w! FIȘIER)."
 
-msgid "Wait for the reply to finish, or press Esc to stop it."
-msgstr "Așteaptă terminarea răspunsului sau apasă Esc pentru a-l opri."
+msgid "Wait for the reply to finish, or press Ctrl+C to stop it."
+msgstr "Așteaptă terminarea răspunsului sau apasă Ctrl+C pentru a-l opri."
 
 msgid "No API key found. Set the ANTHROPIC_API_KEY environment variable, then restart."
 msgstr "Nu am găsit o cheie API. Setează variabila ANTHROPIC_API_KEY și repornește."

@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define CGTP_TUI_IFACE_VERSION 4u
+#define CGTP_TUI_IFACE_VERSION 6u
 
 typedef enum cgtp_ui_role {
 	CGTP_UI_USER = 0,
@@ -45,7 +45,8 @@ typedef enum cgtp_ui_event_type {
 	CGTP_UI_EV_SAVE,
 	CGTP_UI_EV_SUSPEND, /* Ctrl+Z: save state, then call suspend() */
 	CGTP_UI_EV_PASTE,   /* text: a large paste to keep; answer with insert_input */
-	CGTP_UI_EV_PAUSE    /* Pause key: stop the reply, or resume a paused one */
+	CGTP_UI_EV_PAUSE,   /* Pause key: stop the reply, or resume a paused one */
+	CGTP_UI_EV_ANSWER   /* id: non-zero for yes, after ask_yes_no() */
 } cgtp_ui_event_type;
 
 typedef struct cgtp_ui_event {
@@ -71,7 +72,30 @@ typedef struct cgtp_tui_options {
 	const cgtp_clip_iface *x11_clipboard; /* optional, borrowed */
 	int mouse;    /* terminal mouse support */
 	int web_port; /* for the web front end */
+	/* Where copying writes: "primary", "clipboard" or "both" (NULL). */
+	const char *selection;
 } cgtp_tui_options;
+
+/* A command for the palette and for Tab completion. */
+typedef struct cgtp_ui_command {
+	const char *name;  /* "/model" */
+	/* "/model NAME"; an argument outside [] makes Enter insert, not run. */
+	const char *usage; /* may be NULL */
+	const char *help;  /* one line, may be NULL */
+} cgtp_ui_command;
+
+typedef enum cgtp_ui_agent_state {
+	CGTP_UI_AGENT_IDLE = 0,
+	CGTP_UI_AGENT_WORKING,
+	CGTP_UI_AGENT_WAITING,
+	CGTP_UI_AGENT_DONE,
+	CGTP_UI_AGENT_FAILED
+} cgtp_ui_agent_state;
+
+typedef struct cgtp_ui_agent {
+	const char *name;
+	cgtp_ui_agent_state state;
+} cgtp_ui_agent;
 
 typedef struct cgtp_tui cgtp_tui;
 
@@ -80,6 +104,9 @@ typedef struct cgtp_ui_view {
 	long scroll; /* rows scrolled up from the bottom */
 	int sidebar;
 } cgtp_ui_view;
+
+/* A program that takes over the terminal; returns its exit status. */
+typedef int (*cgtp_ui_foreground_fn)(void *userdata);
 
 typedef struct cgtp_tui_iface {
 	cgtp_err (*open)(const cgtp_tui_options *options, cgtp_tui **out);
@@ -121,6 +148,20 @@ typedef struct cgtp_tui_iface {
 	void (*set_search)(cgtp_tui *tui, const char *pattern);
 	/* Inserts text at the cursor of the prompt. */
 	cgtp_err (*insert_input)(cgtp_tui *tui, const char *text);
+	/* Lists are copied; a count of zero empties them. */
+	cgtp_err (*set_commands)(cgtp_tui *tui, const cgtp_ui_command *list, size_t count);
+	/* Argument words of one command, such as the models of "/model". */
+	cgtp_err (*set_completions)(cgtp_tui *tui, const char *command, const char *const *words,
+	                            size_t count);
+	/* Prompt history of the open chat, oldest first. */
+	cgtp_err (*history_add)(cgtp_tui *tui, const char *text);
+	void (*history_clear)(cgtp_tui *tui);
+	/* Asks until answered with an ANSWER event; NULL withdraws it. */
+	cgtp_err (*ask_yes_no)(cgtp_tui *tui, const char *question);
+	cgtp_err (*set_agents)(cgtp_tui *tui, const cgtp_ui_agent *list, size_t count);
+	/* Leaves the screen to `fn` and returns once the user has read what it
+	 * printed. NULL when the front end has no terminal to give away. */
+	cgtp_err (*run_foreground)(cgtp_tui *tui, cgtp_ui_foreground_fn fn, void *userdata);
 } cgtp_tui_iface;
 
 #ifdef __cplusplus

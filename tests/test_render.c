@@ -9,7 +9,10 @@
 
 #include "input.h"
 #include "blocks.h"
+#include "editor.h"
+#include "palette.h"
 #include "render.h"
+#include "snippet.h"
 #include "text.h"
 
 static int failures;
@@ -180,6 +183,107 @@ static void test_input_buffer(void)
 	cgtp_input_free(&in);
 }
 
+static int text_is(const cgtp_editor *ed, const char *want)
+{
+	return strcmp(ed->in.buf ? ed->in.buf : "", want) == 0;
+}
+
+static void test_editor(void)
+{
+	cgtp_editor ed;
+	size_t from;
+	size_t to;
+
+	cgtp_editor_init(&ed);
+	CHECK(cgtp_editor_set(&ed, "one two.three", 13) == CGTP_OK);
+	cgtp_editor_delete_word_left(&ed);
+	CHECK(text_is(&ed, "one two."));
+	(void)cgtp_editor_move(&ed, CGTP_MOVE_WORD_LEFT, 0, 80);
+	(void)cgtp_editor_move(&ed, CGTP_MOVE_WORD_LEFT, 0, 80);
+	CHECK(ed.in.cursor == 4);
+	cgtp_editor_delete_word_right(&ed);
+	CHECK(text_is(&ed, "one ."));
+	(void)cgtp_editor_move(&ed, CGTP_MOVE_HOME, 0, 80);
+	(void)cgtp_editor_move(&ed, CGTP_MOVE_WORD_RIGHT, 1, 80);
+	CHECK(cgtp_editor_selection(&ed, &from, &to) && from == 0 && to == 3);
+	CHECK(cgtp_editor_type(&ed, 'X') == CGTP_OK);
+	CHECK(text_is(&ed, "X .") && !cgtp_editor_selection(&ed, NULL, NULL));
+	cgtp_editor_clear(&ed);
+	CHECK(ed.in.len == 0);
+	CHECK(cgtp_editor_undo(&ed) && text_is(&ed, "X ."));
+
+	CHECK(cgtp_editor_set(&ed, "", 0) == CGTP_OK);
+	CHECK(cgtp_editor_history_add(&ed, "first") == CGTP_OK);
+	CHECK(cgtp_editor_history_add(&ed, "second\nline") == CGTP_OK);
+	(void)cgtp_editor_type(&ed, 'd');
+	CHECK(cgtp_editor_history_step(&ed, -1) && text_is(&ed, "second\nline"));
+	CHECK(!cgtp_editor_on_first_row(&ed, 80) && cgtp_editor_on_last_row(&ed, 80));
+	CHECK(cgtp_editor_history_step(&ed, -1) && text_is(&ed, "first"));
+	CHECK(!cgtp_editor_history_step(&ed, -1));
+	CHECK(cgtp_editor_history_step(&ed, 1));
+	CHECK(cgtp_editor_history_step(&ed, 1) && text_is(&ed, "d"));
+	cgtp_editor_free(&ed);
+}
+
+static void test_snippet(void)
+{
+	cgtp_snippet s;
+
+	cgtp_snippet_init(&s);
+	CHECK(cgtp_snippet_open(&s, "alpha\n\tbeta\ngamma", 17) == CGTP_OK);
+	(void)cgtp_snippet_key(&s, 'V');
+	CHECK(cgtp_snippet_key(&s, 'y') == CGTP_SNIP_COPY);
+	CHECK(strcmp(s.out.data, "alpha\n") == 0);
+	/* A drag over "beta", past the tab that shows as four cells. */
+	cgtp_snippet_point(&s, 1, 4, 0, 80);
+	cgtp_snippet_point(&s, 1, 7, 1, 80);
+	CHECK(cgtp_snippet_pick(&s) == CGTP_SNIP_COPY);
+	CHECK(strcmp(s.out.data, "alpha\nbeta") == 0 && s.npicked == 2);
+	(void)cgtp_snippet_key(&s, 'd');
+	(void)cgtp_snippet_key(&s, 'd');
+	CHECK(strcmp(s.ed.in.buf, "alpha\ngamma") == 0);
+	(void)cgtp_snippet_key(&s, 'c');
+	(void)cgtp_snippet_key(&s, 'c');
+	(void)cgtp_snippet_key(&s, 'z');
+	CHECK(strcmp(s.ed.in.buf, "alpha\nz") == 0);
+	CHECK(cgtp_snippet_escape(&s) == CGTP_SNIP_NONE);
+	(void)cgtp_snippet_key(&s, 's');
+	(void)cgtp_snippet_key(&s, 'f');
+	(void)cgtp_snippet_key(&s, 'z');
+	CHECK(cgtp_snippet_key(&s, '\r') == CGTP_SNIP_SAVE);
+	CHECK(strcmp(s.path, "fz") == 0 && !s.force);
+	CHECK(cgtp_snippet_escape(&s) == CGTP_SNIP_CLOSE);
+	cgtp_snippet_free(&s);
+}
+
+static void test_palette(void)
+{
+	static const cgtp_ui_command list[] = {
+		{ "/model", "/model NAME", "change the model" },
+		{ "/memory", "/memory", "show notes" },
+		{ "/help", "/help [TOPIC]", "list commands" }
+	};
+	static const char *const models[] = { "claude-opus", "claude-sonnet" };
+	cgtp_commands c = { 0 };
+	cgtp_palette_item items[8];
+	cgtp_buf out = { 0 };
+
+	CHECK(cgtp_commands_set(&c, list, 3) == CGTP_OK);
+	CHECK(cgtp_commands_set_words(&c, "/model", models, 2) == CGTP_OK);
+	CHECK(cgtp_commands_match(&c, "mo", items, 8) == 2);
+	CHECK(strcmp(items[0].line, "/model") == 0 && items[0].needs_args && items[0].has_words);
+	CHECK(cgtp_commands_match(&c, "help", items, 8) == 1 && !items[0].needs_args);
+	CHECK(cgtp_commands_match(&c, "model son", items, 8) == 1);
+	CHECK(strcmp(items[0].line, "/model claude-sonnet") == 0);
+	CHECK(cgtp_commands_complete(&c, "/mod", &out) == 1 && strcmp(out.data, "/model ") == 0);
+	CHECK(cgtp_commands_complete(&c, "/m", &out) == 2);
+	CHECK(cgtp_commands_complete(&c, "/model cl", &out) == 1);
+	CHECK(strcmp(out.data, "/model claude-") == 0);
+	CHECK(cgtp_commands_complete(&c, "/usr/lib: error", &out) == 0);
+	free(out.data);
+	cgtp_commands_free(&c);
+}
+
 static void test_blocks(void)
 {
 	const char *src = "para one\nstill one\n\n```c\nint a;\n\nint b;\n```\ntail";
@@ -207,6 +311,9 @@ int main(void)
 	test_sanitize_and_unicode();
 	test_long_word_and_plain();
 	test_input_buffer();
+	test_editor();
+	test_snippet();
+	test_palette();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
 		return 1;

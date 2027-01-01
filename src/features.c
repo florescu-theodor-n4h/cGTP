@@ -69,7 +69,12 @@ static const struct {
 	{ "/retry", "/retry", "send the last message again" },
 	{ "/continue", "/continue", "extend the last reply" },
 	{ "/summarize", "/summarize", "replace old messages by a summary" },
-	{ "/model", "/model [name]", "show or change the model" },
+	{ "/model", "/model [[provider:]name]", "show or change the model" },
+	{ "/models", "/models", "models you can use" },
+	{ "/agents", "/agents [stop NAME|steer NAME text|reset NAME text]",
+	  "watch and direct sub-agents" },
+	{ "/rubber-duck", "/rubber-duck question", "a second opinion from another model" },
+	{ "/fork", "/fork [summary]", "continue in a copy of this chat, whole or summarised" },
 	{ "/think", "/think on [N]|off", "extended thinking" },
 	{ "/cost", "/cost", "tokens and approximate cost" },
 	{ "/budget", "/budget [name value|extend N]", "spending and runaway limits" },
@@ -83,6 +88,8 @@ static const struct {
 	{ "/ide", "/ide on|off", "development tools for this folder" },
 	{ "/set", "/set [name value]", "project settings (/ide)" },
 	{ "/fleet", "/fleet goal|status|stop", "parallel workers (/ide)" },
+	{ "/debug", "/debug [last|header|body|unset|fix|save]",
+	  "inspect and adjust API requests" },
 	{ "/quit", "/quit", "leave" }
 };
 
@@ -151,13 +158,19 @@ static const char *currency(const struct app *app)
 	return c ? c : "USD";
 }
 
-static int price_of(const struct app *app, const char *model, cgtp_price *price)
+int features_price(const struct app *app, const char *model, cgtp_price *price)
 {
 	char key[192];
+	char provider[32];
 	const char *value;
 
 	snprintf(key, sizeof key, "price.%s", model);
 	value = cgtp_config_extra(&app->cfg, key);
+	if (!value) {
+		snprintf(key, sizeof key, "price.%s",
+		         app_split_model(app, model, provider, sizeof provider));
+		value = cgtp_config_extra(&app->cfg, key);
+	}
 	return value && cgtp_price_parse(value, price) == CGTP_OK;
 }
 
@@ -423,6 +436,29 @@ static double lowest(double current, double limit, double used)
 	return current <= 0 || left < current ? left : current;
 }
 
+/* Spending this much while the user is away deserves their attention. */
+#define SPEND_WARNING 100.0
+
+void features_spend_warning(struct app *app)
+{
+	char text[256];
+
+	if (app->cfg.enterprise || app->spend_warned)
+		return;
+	app->spend_warned = 1;
+	snprintf(text, sizeof text, "Warning: more than %.0f %s spent without any input from you. "
+	         "Press Ctrl+C or type /cost to check.", SPEND_WARNING, currency(app));
+	app->ui->alert(app->tui, 1, "alarm", text);
+	app_info(app, text);
+}
+
+/* Any input shows someone is watching, and the count starts again. */
+void features_attended(struct app *app)
+{
+	app->unattended = 0;
+	app->spend_warned = 0;
+}
+
 int features_allow_request(struct app *app)
 {
 	cgtp_budget b = effective(app);
@@ -442,7 +478,9 @@ int features_allow_request(struct app *app)
 		                "/budget extend AMOUNT allows more.", which);
 		return 0;
 	}
-	if (price_of(app, app_model(app), &limits.price)) {
+	if (features_price(app, app_model(app), &limits.price)) {
+		if (!app->cfg.enterprise && !app->spend_warned)
+			limits.warn = lowest(0, SPEND_WARNING, app->unattended);
 		limits.money = lowest(limits.money, b.request, 0);
 		limits.money = lowest(limits.money, b.conversation, conversation);
 		limits.money = lowest(limits.money, b.day, day);
@@ -463,34 +501,43 @@ int features_allow_request(struct app *app)
 	return 1;
 }
 
+void features_account(struct app *app, const char *model, const cgtp_tokens *t)
+{
+	cgtp_price price;
+	double cost = 0;
+	char detail[DETAIL_LEN];
+
+	if (t->input == 0 && t->output == 0)
+		return;
+	if (features_price(app, model, &price))
+		cost = cgtp_price_cost(&price, t);
+	app->session_cost += cost;
+	app->unattended += cost;
+	if (app->unattended >= SPEND_WARNING)
+		features_spend_warning(app);
+	app->session_in += t->input + t->cache_read + t->cache_write;
+	app->session_out += t->output;
+	snprintf(detail, sizeof detail, "%.64s: %ld in, %ld out, ~%.4f %s", model, t->input,
+	         t->output, cost, currency(app));
+	record(app, K_REQUEST, detail);
+	if (app->store &&
+	    cgtp_storage_usage_add(app->store, app->conv->id, time(NULL), model, t->input,
+	                           t->output, t->cache_read, t->cache_write, cost) != CGTP_OK)
+		app_notice(app, "Warning: the usage could not be recorded: %s",
+		           cgtp_storage_errmsg(app->store));
+}
+
 void features_usage(struct app *app, const cgtp_provider_result *res)
 {
 	cgtp_provider_result side;
-	cgtp_price price;
 	cgtp_tokens t;
-	double cost = 0;
-	char detail[DETAIL_LEN];
 
 	cgtp_session_take_usage(app->session, &side);
 	t.input = res->input_tokens + side.input_tokens;
 	t.output = res->output_tokens + side.output_tokens;
 	t.cache_read = res->cache_read_tokens + side.cache_read_tokens;
 	t.cache_write = res->cache_write_tokens + side.cache_write_tokens;
-	if (t.input == 0 && t.output == 0)
-		return;
-	if (price_of(app, app_model(app), &price))
-		cost = cgtp_price_cost(&price, &t);
-	app->session_cost += cost;
-	app->session_in += t.input + t.cache_read + t.cache_write;
-	app->session_out += t.output;
-	snprintf(detail, sizeof detail, "%.64s: %ld in, %ld out, ~%.4f %s", app_model(app),
-	         t.input, t.output, cost, currency(app));
-	record(app, K_REQUEST, detail);
-	if (app->store &&
-	    cgtp_storage_usage_add(app->store, app->conv->id, time(NULL), app_model(app), t.input,
-	                           t.output, t.cache_read, t.cache_write, cost) != CGTP_OK)
-		app_notice(app, "Warning: the usage could not be recorded: %s",
-		           cgtp_storage_errmsg(app->store));
+	features_account(app, app_model(app), &t);
 }
 
 static void cost_row(struct app *app, cgtp_buf *b, const char *label, const cgtp_usage_total *t,
@@ -517,7 +564,7 @@ static void cmd_cost(struct app *app)
 	cgtp_usage_total t;
 	cgtp_budget limits = effective(app);
 	cgtp_price price;
-	int priced = price_of(app, app_model(app), &price);
+	int priced = features_price(app, app_model(app), &price);
 	double conversation;
 	double day;
 	cgtp_buf b;
@@ -1222,11 +1269,14 @@ void features_apply_settings(struct app *app)
 
 static void ide_off(struct app *app)
 {
+	/* The names of ide_extras, which is declared with ide_on below. */
+	static const char *const parts[] = { "ide", "index", "lsp", "coreutils" };
 	cgtp_buf reply;
+	size_t i;
 
 	cgtp_buf_init(&reply);
-	(void)module_reply(app, "ide", "off", &reply);
-	(void)module_reply(app, "index", "off", &reply);
+	for (i = 0; i < sizeof parts / sizeof parts[0]; i++)
+		(void)module_reply(app, parts[i], "off", &reply);
 	cgtp_buf_free(&reply);
 	cgtp_storage_close(app->project);
 	app->project = NULL;
@@ -1234,14 +1284,20 @@ static void ide_off(struct app *app)
 	features_apply_settings(app);
 	(void)app->provider_iface->set_thinking(app->provider,
 		app->cfg.thinking_budget < app->cfg.max_tokens ? app->cfg.thinking_budget : 0);
-	(void)app->provider_iface->set_model(app->provider, app_model(app));
+	(void)app_select_model(app, app_model(app));
 }
+
+/* Parts of /ide that add to it; a missing one does not keep it off. */
+static const char *const ide_extras[] = { "lsp", "coreutils" };
+
+#define NEXTRAS (sizeof ide_extras / sizeof ide_extras[0])
 
 static void ide_on(struct app *app)
 {
 	char reason[512] = "";
 	char path[4200];
 	cgtp_buf reply;
+	size_t i;
 
 	if (cgtp_project_root(".", app->project_root, sizeof app->project_root, reason,
 	                      sizeof reason) != CGTP_OK) {
@@ -1261,6 +1317,14 @@ static void ide_on(struct app *app)
 	}
 	cgtp_buf_reset(&reply);
 	(void)module_reply(app, "index", "on", &reply);
+	for (i = 0; i < NEXTRAS; i++) {
+		if (app_open_toolset(app, ide_extras[i], reason, sizeof reason) != 0) {
+			app_notice(app, "%s", reason);
+			continue;
+		}
+		cgtp_buf_reset(&reply);
+		(void)module_reply(app, ide_extras[i], "on", &reply);
+	}
 	snprintf(path, sizeof path, "%s/.cgtp-ide.db", app->project_root);
 	if (cgtp_storage_open(path, &app->project, reason, sizeof reason) != CGTP_OK) {
 		app->project = NULL;
@@ -1268,7 +1332,7 @@ static void ide_on(struct app *app)
 	}
 	app->ide = 1;
 	features_apply_settings(app);
-	(void)app->provider_iface->set_model(app->provider, app_model(app));
+	(void)app_select_model(app, app_model(app));
 	cgtp_buf_reset(&reply);
 	addf(&reply, "**IDE mode on** for `%s`. Development tools are offered to the model; "
 	     "writes and commands ask first. `/ide off` turns them off.\n\n", app->project_root);
@@ -1342,7 +1406,7 @@ static void cmd_set(struct app *app, const char *arg)
 		}
 	}
 	features_apply_settings(app);
-	(void)app->provider_iface->set_model(app->provider, app_model(app));
+	(void)app_select_model(app, app_model(app));
 	app_notice(app, "Project setting %s = %s", key, value);
 	app_update_status(app, NULL);
 }
@@ -1427,6 +1491,60 @@ const char *features_suggest(const char *cmd)
 	return best;
 }
 
+static void ui_commands(struct app *app);
+
+/* The command table and model names, for the palette and Tab completion. */
+void features_ui_setup(struct app *app)
+{
+	ui_commands(app);
+	features_ui_models(app);
+}
+
+static void ui_commands(struct app *app)
+{
+	cgtp_ui_command list[NCOMMANDS];
+	size_t i;
+
+	for (i = 0; i < NCOMMANDS; i++) {
+		list[i].name = commands[i].name;
+		list[i].usage = commands[i].usage;
+		list[i].help = commands[i].help;
+	}
+	if (app->ui->set_commands(app->tui, list, NCOMMANDS) != CGTP_OK)
+		app_notice(app, "%s", "Error: out of memory");
+}
+
+void features_ui_models(struct app *app)
+{
+	const char *lists[2];
+	char *copy;
+	char *words[256];
+	size_t n = 0;
+	size_t i;
+
+	lists[0] = cgtp_config_extra(&app->cfg, "models.list");
+	lists[1] = app->known_models;
+	if (app->cfg.policy_lock_model)
+		return;
+	copy = malloc((lists[0] ? strlen(lists[0]) : 0) + (lists[1] ? strlen(lists[1]) : 0) + 2);
+	if (!copy)
+		return;
+	sprintf(copy, "%s\n%s", lists[0] ? lists[0] : "", lists[1] ? lists[1] : "");
+	for (i = 0; copy[i] && n < sizeof words / sizeof words[0]; i++) {
+		if (strchr(", \n", copy[i]))
+			copy[i] = '\0';
+		else if (i == 0 || !copy[i - 1])
+			words[n++] = copy + i;
+	}
+	/* The last word may run on past the limit. */
+	for (; copy[i]; i++) {
+		if (strchr(", \n", copy[i]))
+			copy[i] = '\0';
+	}
+	(void)app->ui->set_completions(app->tui, "/model", (const char *const *)words, n);
+	free(copy);
+}
+
 int features_command(struct app *app, const char *cmd, const char *arg)
 {
 	if (strcmp(cmd, "/confirm") == 0) {
@@ -1477,6 +1595,12 @@ int features_command(struct app *app, const char *cmd, const char *arg)
 		cmd_set(app, arg);
 	} else if (strcmp(cmd, "/fleet") == 0) {
 		fleet_command(app, arg);
+	} else if (strcmp(cmd, "/agents") == 0) {
+		helpers_command(app, arg);
+	} else if (strcmp(cmd, "/rubber-duck") == 0) {
+		helpers_duck(app, arg);
+	} else if (strcmp(cmd, "/debug") == 0) {
+		debug_command(app, arg);
 	} else {
 		return 0;
 	}

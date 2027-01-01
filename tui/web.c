@@ -48,6 +48,8 @@ struct cgtp_tui {
 	char *status;
 	char *notice;
 	char *approval;
+	int asking; /* `approval` holds a yes or no question */
+	char *agents;
 	char *search;
 	cgtp_buf draft;
 	unsigned draft_set; /* bumped when the program replaces the prompt */
@@ -87,7 +89,7 @@ static const char *const page[] = {
 "<div id=f>Find: <input id=q placeholder='* ? # @ | ^ $'> <span id=fc></span></div>"
 "<main><nav id=c></nav><pre id=t></pre></main><div id=n></div><div id=s></div>"
 "<textarea id=i placeholder='Enter sends, Shift+Enter adds a line, /help'></textarea>"
-"<div id=ap><h3>Approval needed</h3><pre id=apt></pre>"
+"<div id=ap><h3 id=aph>Approval needed</h3><pre id=apt></pre>"
 "<button id=run>Run</button><button id=deny>Deny</button></div>",
 "<script>"
 "const T=new URLSearchParams(location.search).get('t');let v=-1,ds=-1,msgs=[],timer;"
@@ -101,7 +103,7 @@ static const char *const page[] = {
 "const b=document.createElement('button');b.textContent=l;b.onclick=f;$('bar').appendChild(b)}"
 "function cmd(c){send('submit',{text:c})}"
 "function go(){const x=$('i').value;if(x.trim()){send('submit',{text:x});$('i').value=''}}"
-"$('i').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();go()}else if(e.key==='Escape')send('stop');"
+"$('i').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();go()}else if(e.key==='F1'){e.preventDefault();cmd('/help')}"
 "else if(e.key==='Pause')send('pause')};"
 "$('i').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>send('draft',{text:$('i').value}),1000)};"
 "$('run').onclick=()=>send('approve');$('deny').onclick=()=>send('deny');",
@@ -121,7 +123,9 @@ static const char *const page[] = {
 "if(d&&l[0]=='+')k.className='add';if(d&&l[0]=='-')k.className='del';e.appendChild(k)}}"
 "$('q').oninput=draw;"
 "async function poll(){try{const s=await(await fetch('/state?t='+T+'&v='+v)).json();if(s.v!==v){v=s.v;msgs=s.messages;"
-"$('s').textContent=(s.busy?'[working] ':'')+s.status;$('n').textContent=s.notice;"
+"$('s').textContent=(s.busy?'[working] ':'')+s.status+(s.agents?'  ['+s.agents+']':'');$('n').textContent=s.notice;"
+"$('aph').textContent=s.asking?'Question':'Approval needed';"
+"$('run').textContent=s.asking?'Yes':'Run';$('deny').textContent=s.asking?'No':'Deny';"
 "$('ap').style.display=s.approval?'block':'none';diff($('apt'),s.approval||'');"
 "if(s.search!==null)$('q').value=s.search;"
 "if(s.draftSet!==ds){ds=s.draftSet;$('i').value=s.draft}"
@@ -200,6 +204,10 @@ static cgtp_err state(cgtp_tui *tui, unsigned long seen, cgtp_buf *out)
 	if (err == CGTP_OK)
 		err = json_field(out, ",\"approval\":", tui->approval);
 	if (err == CGTP_OK)
+		err = cgtp_buf_append_str(out, tui->asking ? ",\"asking\":true" : ",\"asking\":false");
+	if (err == CGTP_OK)
+		err = json_field(out, ",\"agents\":", tui->agents ? tui->agents : "");
+	if (err == CGTP_OK)
 		err = json_field(out, ",\"search\":", tui->search);
 	if (err == CGTP_OK)
 		err = json_field(out, ",\"draft\":", tui->draft.data ? tui->draft.data : "");
@@ -260,7 +268,8 @@ static int action(cgtp_tui *tui, const char *a, const char *text, const char *id
 	} else if (strcmp(a, "delete") == 0) {
 		request(tui, CGTP_UI_EV_SUBMIT, 0, "/delete");
 	} else if ((strcmp(a, "approve") == 0 || strcmp(a, "deny") == 0) && tui->approval) {
-		request(tui, CGTP_UI_EV_APPROVAL, a[0] == 'a', NULL);
+		request(tui, tui->asking ? CGTP_UI_EV_ANSWER : CGTP_UI_EV_APPROVAL, a[0] == 'a', NULL);
+		tui->asking = 0;
 		replace(tui, &tui->approval, NULL);
 	} else if (strcmp(a, "quit") == 0) {
 		request(tui, CGTP_UI_EV_QUIT, 0, NULL);
@@ -461,7 +470,7 @@ static void web_close(cgtp_tui *tui)
 	free(tui->status);
 	free(tui->notice);
 	free(tui->approval);
-	free(tui->search);
+	free(tui->agents);
 	free(tui->event_text);
 	free(tui->ui_text);
 	free(tui->ui_draft);
@@ -624,6 +633,7 @@ static cgtp_err web_ask_approval(cgtp_tui *tui, const char *title, const char *b
 	mtx_lock(&tui->lock);
 	free(tui->approval);
 	tui->approval = text;
+	tui->asking = 0;
 	changed(tui);
 	mtx_unlock(&tui->lock);
 	return CGTP_OK;
@@ -701,6 +711,83 @@ static cgtp_err web_insert_input(cgtp_tui *tui, const char *text)
 	return err;
 }
 
+/* The browser has its own editing; commands and history are not offered. */
+static cgtp_err web_set_commands(cgtp_tui *tui, const cgtp_ui_command *list, size_t count)
+{
+	(void)tui;
+	(void)list;
+	(void)count;
+	return CGTP_OK;
+}
+
+static cgtp_err web_set_completions(cgtp_tui *tui, const char *command, const char *const *words,
+                                    size_t count)
+{
+	(void)tui;
+	(void)command;
+	(void)words;
+	(void)count;
+	return CGTP_OK;
+}
+
+static cgtp_err web_history_add(cgtp_tui *tui, const char *text)
+{
+	(void)tui;
+	(void)text;
+	return CGTP_OK;
+}
+
+static void web_history_clear(cgtp_tui *tui)
+{
+	(void)tui;
+}
+
+/* Shares the dialog of the approvals, which are more urgent. */
+static cgtp_err web_ask_yes_no(cgtp_tui *tui, const char *question)
+{
+	cgtp_err err = CGTP_OK;
+
+	mtx_lock(&tui->lock);
+	if (tui->approval && !tui->asking) {
+		err = CGTP_ERR_INVALID;
+	} else {
+		replace(tui, &tui->approval, question);
+		tui->asking = question != NULL;
+		if (question && !tui->approval)
+			err = CGTP_ERR_NOMEM;
+	}
+	mtx_unlock(&tui->lock);
+	return err;
+}
+
+static cgtp_err web_set_agents(cgtp_tui *tui, const cgtp_ui_agent *list, size_t count)
+{
+	static const char *const states[] = { "idle", "working", "waiting", "done", "failed" };
+	cgtp_buf text;
+	cgtp_err err = CGTP_OK;
+	size_t i;
+
+	cgtp_buf_init(&text);
+	for (i = 0; err == CGTP_OK && i < count; i++) {
+		unsigned s = (unsigned)list[i].state;
+
+		err = cgtp_buf_append_str(&text, i ? ", " : "");
+		if (err == CGTP_OK)
+			err = cgtp_buf_append_str(&text, list[i].name ? list[i].name : "");
+		if (err == CGTP_OK)
+			err = cgtp_buf_append_str(&text, ": ");
+		if (err == CGTP_OK)
+			err = cgtp_buf_append_str(&text, states[s < 5 ? s : 0]);
+	}
+	if (err == CGTP_OK) {
+		mtx_lock(&tui->lock);
+		replace(tui, &tui->agents, text.data ? text.data : "");
+		mtx_unlock(&tui->lock);
+	}
+	cgtp_buf_free(&text);
+	return err;
+}
+
 static const cgtp_tui_iface web_iface = {
 	web_open,
 	web_close,
@@ -721,7 +808,14 @@ static const cgtp_tui_iface web_iface = {
 	web_suspend,
 	web_alert,
 	web_set_search,
-	web_insert_input
+	web_insert_input,
+	web_set_commands,
+	web_set_completions,
+	web_history_add,
+	web_history_clear,
+	web_ask_yes_no,
+	web_set_agents,
+	NULL /* run_foreground: a browser must never get a shell */
 };
 
 static const cgtp_module_info web_info = {
